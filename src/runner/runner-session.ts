@@ -53,6 +53,7 @@ import { structuredRetryPrompt } from "../structured-output.js";
 import type { AgentConfig, EffectiveThinkingLevel, SubagentType } from "../types.js";
 import { clearDurableContextUsage, setDurableContextUsage } from "../usage.js";
 import { restoreBranchModel, restoreBranchThinkingLevel } from "./branch-selection.js";
+import { installDurableExtensionHookBridge } from "./durable-extension-hooks.js";
 import { bridgeDurableTool, bridgePiToolToDurableTool } from "./durable-tool-bridge.js";
 import {
   installExtensionToolScope,
@@ -814,6 +815,12 @@ async function executeDurableAgentPrompt(
 
   const storage = options.storage ?? new MemoryStorage();
   const baseContext = options.signal ? withAbortSignal(options.signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+
+  installDurableExtensionHookBridge({
+    registry,
+    extensionRunner: (session as any)._extensionRunner,
+    syncSession: drainCommitted,
+  });
 
   const harness = await Harness.open(
     storage,
