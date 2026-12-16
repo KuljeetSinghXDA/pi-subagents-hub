@@ -187,4 +187,57 @@ describe("durable extension request hooks", () => {
 
 		expect(installs).toHaveLength(0);
 	});
+
+	it("syncs the child session before before_provider_request-only handlers", async () => {
+		writeFileSync(
+			join(cwd, "agent", "extensions", "hooks.js"),
+			`export default function (pi) {
+	pi.on("before_provider_request", async (event, ctx) => {
+		const entries = ctx.sessionManager.buildContextEntries();
+		const users = entries.filter((entry) => entry.type === "message" && entry.message?.role === "user");
+		const first = users[0]?.message?.content;
+		const firstText = typeof first === "string" ? first : JSON.stringify(first ?? "");
+		if (!event.payload || typeof event.payload !== "object") return event.payload;
+		return { ...event.payload, extensionMarker: "users=" + users.length + " first=" + firstText.includes("first prompt") };
+	});
+}
+`,
+		);
+		const model = faux.getModel();
+		const seenPayloads: unknown[] = [];
+		const stream = (_model: unknown, context: { messages: Message[] }, opts: any) => {
+			const events = new AssistantMessageEventStream();
+			queueMicrotask(async () => {
+				try {
+					const payload = { messages: context.messages };
+					seenPayloads.push(opts?.onPayload ? await opts.onPayload(payload) : payload);
+					events.push({ type: "done", reason: "stop", message: answer("done") });
+					events.end();
+				} catch (error) {
+					events.endWithError(error);
+				}
+			});
+			return events;
+		};
+		const ctx: any = {
+			cwd,
+			isProjectTrusted: () => true,
+			model,
+			getSystemPrompt: () => "Parent",
+			modelRegistry: {
+				find: () => model,
+				getAll: () => [model],
+				getAvailable: () => [model],
+				hasConfiguredAuth: () => true,
+				getApiKeyAndHeaders: async () => ({ ok: true, apiKey: "test" }),
+				streamSimple: stream,
+				stream: stream,
+			},
+		};
+		const result = await runAgent(ctx, "hook-test", "first prompt", {
+			pi: { exec: async () => ({ code: 1, stdout: "", stderr: "" }) },
+		});
+		expect(result.failure).toBeUndefined();
+		expect(seenPayloads[0]).toMatchObject({ extensionMarker: "users=1 first=true" });
+	});
 });

@@ -703,7 +703,8 @@ async function executeDurableAgentPrompt(
               async next() {
                 if (first) {
                   first = false;
-                  await drainCommitted();
+                  if (!syncedBeforeRequest) await drainCommitted();
+                  syncedBeforeRequest = false;
                   if ((session as any).agent?.finishTurn) {
                     await (session as any).agent.finishTurn(
                       { message: activeAssistantMessage ?? { role: "assistant", content: [] }, toolResults: [] },
@@ -815,11 +816,15 @@ async function executeDurableAgentPrompt(
 
   const storage = options.storage ?? new MemoryStorage();
   const baseContext = options.signal ? withAbortSignal(options.signal, BACKGROUND_CONTEXT) : BACKGROUND_CONTEXT;
+  let syncedBeforeRequest = false;
 
   installDurableExtensionHookBridge({
     registry,
     extensionRunner: (session as any)._extensionRunner,
-    syncSession: drainCommitted,
+    syncSession: async () => {
+      await drainCommitted();
+      syncedBeforeRequest = true;
+    },
   });
 
   const harness = await Harness.open(

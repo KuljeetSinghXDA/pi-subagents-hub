@@ -38,9 +38,10 @@ export function installDurableExtensionHookBridge(options: DurableExtensionHookB
 	if (!hasContext && !hasProviderRequest) return;
 
 	const hooks: Partial<GenerationHooks> = {};
-	if (hasContext) {
+	if (hasContext || hasProviderRequest) {
 		hooks.beforeRequest = async ({ messages }) => {
 			await syncSession();
+			if (!hasContext) return { messages: messages as unknown as readonly Message[] };
 			const transformed = await emitContext(messages as unknown as AgentMessage[]);
 			return { messages: transformed as unknown as readonly Message[] };
 		};
