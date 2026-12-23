@@ -15,7 +15,7 @@ import { locateAgentFile } from "../agent-file-toggle.js";
 import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
 import { rowDescription, sourceIndicator, sourceLegend } from "../agent-source-badge.js";
 import { getAgentConfig, getAllTypes, getModelLabelFromConfig } from "../agent-types.js";
-import { stripAgentPrefix } from "../mention.js";
+import { resolveMentionTarget } from "../mention.js";
 import { type ModelRegistry, resolveModel } from "../model-resolver.js";
 import { packageNameForPath } from "../package-resources.js";
 import type { SubagentScheduler } from "../schedule.js";
@@ -61,10 +61,7 @@ export function resolveCommandTarget(
   name: string,
   manager: AgentManager,
 ): { record: AgentRecord } | { tombstone: AgentTombstone } | undefined {
-  const stripped = name.replace(/^@/, "").trim();
-  const alias = stripAgentPrefix(stripped);
-  const resolved = manager.resolveMention(stripped)
-    ?? (alias ? manager.resolveMention(alias) : undefined);
+  const resolved = resolveMentionTarget(manager, name);
   if (!resolved) return undefined;
   return resolved.kind === "live" ? { record: resolved.record } : { tombstone: resolved.entry };
 }
@@ -82,9 +79,10 @@ export function getModelLabel(type: string, registry?: ModelRegistry): string {
   return `${label} (→ ${resolvedFull.replace(/-\d{8}$/, "")})`;
 }
 
-export function packageNameOf(cfg: AgentConfig | undefined): string | undefined {
+/** The unscoped npm name of the package an agent came from, resolved against the session's cwd. */
+export function packageNameOf(cfg: AgentConfig | undefined, cwd: string): string | undefined {
   if (cfg?.source !== "package" || !cfg.sourcePath) return undefined;
-  return packageNameForPath(cfg.sourcePath, process.cwd());
+  return packageNameForPath(cfg.sourcePath, cwd);
 }
 
 export async function pauseAgentsCommand(ctx: ExtensionCommandContext, target: string | undefined, deps: PauseContinueDeps) {
@@ -341,7 +339,7 @@ export async function showAllAgentsList(ctx: ExtensionCommandContext, deps: Agen
       id: name,
       label: `${sourceIndicator(cfg)}${name}`,
       currentValue: model,
-      description: rowDescription(name, cfg, packageNameOf(cfg)),
+      description: rowDescription(name, cfg, packageNameOf(cfg, ctx.cwd)),
       values: [model],
     };
   });
@@ -426,7 +424,7 @@ export async function showAgentDetail(ctx: ExtensionCommandContext, name: string
   }
 
   const isPackage = cfg.source === "package";
-  const file = locateAgentFile(name, cfg.sourcePath, undefined, cfg.source);
+  const file = locateAgentFile(name, cfg.sourcePath, ctx.cwd, cfg.source);
   const isDefault = cfg.isDefault === true;
   const disabled = cfg.enabled === false;
 
@@ -447,7 +445,7 @@ export async function showAgentDetail(ctx: ExtensionCommandContext, name: string
     menuOptions = ["Edit", "Disable", "Delete", "Back"];
   }
 
-  const pkgName = packageNameOf(cfg);
+  const pkgName = packageNameOf(cfg, ctx.cwd);
   const choice = await ctx.ui.select(pkgName ? `${name} — ${pkgName}` : name, menuOptions);
   if (!choice || choice === "Back") return;
 

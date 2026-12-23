@@ -17,6 +17,14 @@ function mockTui(rows = 40, columns = 120) {
   return { terminal: { rows, columns }, requestRender: vi.fn() } as any;
 }
 
+/** Embedded host with the viewport height the old windowed overlay left for content. */
+function host(rows = 40) {
+  return {
+    viewportRows: Math.max(1, Math.floor((rows * 70) / 100) - 6),
+    onBack: vi.fn(),
+  };
+}
+
 function mockSession(messages: any[], getToolDefinition?: (name: string) => unknown) {
   let listener: ((event: any) => void) | undefined;
   return {
@@ -52,7 +60,7 @@ function render(messages: any[], over: Partial<AgentRecord> = {}, getToolDefinit
     mockRecord(over),
     activity,
     theme as any,
-    vi.fn(),
+    host(),
   );
   return plain(viewer.render(120));
 }
@@ -180,7 +188,7 @@ describe("tool calls render through pi's ToolExecutionComponent", () => {
       },
     };
     const session = mockSession([{ role: "assistant", content: [CALL] }], () => def);
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, theme as any, host());
     expect(plain(viewer.render(120))).not.toContain("+ diff line");
     await 0; // let the simulated async preview land
     expect(plain(viewer.render(120))).toContain("+ diff line");
@@ -203,7 +211,7 @@ describe("tool calls render through pi's ToolExecutionComponent", () => {
         { type: "toolCall", id: "t1", name: "edit", arguments: { n: 2 } },
       ] },
     ], () => def);
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, theme as any, host());
     viewer.render(120);
     // One render per built block — what matters is that the two calls, despite
     // the colliding id, hold distinct state objects.
@@ -230,7 +238,7 @@ describe("renderer chain (registerToolRenderer extensions, e.g. pi-ui-enhancemen
   it("resolves through the session's extension runner chain before the definition", () => {
     const viewer = new ConversationViewer(
       mockTui(), chainSession((_name, next) => next() ? chainDef : undefined),
-      mockRecord(), undefined, theme as any, vi.fn(),
+      mockRecord(), undefined, theme as any, host(),
     );
     const out = plain(viewer.render(120));
     expect(out).toContain("CHAIN CALL");
@@ -241,7 +249,7 @@ describe("renderer chain (registerToolRenderer extensions, e.g. pi-ui-enhancemen
   it("falls back to the definition merge when the chain passes (next())", () => {
     const viewer = new ConversationViewer(
       mockTui(), chainSession((_name, next) => next()),
-      mockRecord(), undefined, theme as any, vi.fn(),
+      mockRecord(), undefined, theme as any, host(),
     );
     expect(plain(viewer.render(120))).toContain("DEF CALL");
   });
@@ -249,7 +257,7 @@ describe("renderer chain (registerToolRenderer extensions, e.g. pi-ui-enhancemen
   it("falls back to the definition merge when the session has no runner", () => {
     const session = chainSession(undefined);
     delete (session as any).extensionRunner;
-    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(), session, mockRecord(), undefined, theme as any, host());
     expect(plain(viewer.render(120))).toContain("DEF CALL");
   });
 });
@@ -269,7 +277,7 @@ describe("expanded tool output (o / ctrl+o)", () => {
       { role: "assistant", content: [CALL] },
       OK_RESULT,
     ], () => def);
-    return new ConversationViewer(mockTui(60, 120), session, mockRecord(), undefined, theme as any, vi.fn());
+    return new ConversationViewer(mockTui(60, 120), session, mockRecord(), undefined, theme as any, host());
   }
 
   it("starts collapsed and threads the toggle into the renderer on ctrl+o", () => {
@@ -327,6 +335,15 @@ describe("transcript format (main-window components)", () => {
     expect(out).not.toContain("#! rewritten");
   });
 
+  it("caps an orphaned result at RESULT_MAX_CHARS with a truncation note", () => {
+    const head = "A".repeat(16_000);
+    const tail = "TAIL-BEYOND-THE-CAP";
+    const out = render([{ role: "toolResult", toolCallId: "t1", toolName: "bash", isError: false, content: [{ type: "text", text: head + tail }] }]);
+    expect(out).toContain("A".repeat(100));
+    expect(out).toContain("truncated");
+    expect(out).not.toContain(tail);
+  });
+
   it("renders bash executions with command and output", () => {
     const out = render([{
       role: "bashExecution", command: "npm test", output: "all green", exitCode: 0, timestamp: Date.now(),
@@ -360,7 +377,7 @@ describe("live tool output (streaming partials)", () => {
       content: [{ type: "toolCall", id: "t1", name: "bash", arguments: { command: "yes" } }],
     }];
     const session = mockSession(messages);
-    const viewer = new ConversationViewer(mockTui(60, 120), session, mockRecord({ status: "running" }), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(60, 120), session, mockRecord({ status: "running" }), undefined, theme as any, host());
     return { viewer, session };
   }
 
@@ -396,7 +413,7 @@ describe("streaming assistant message", () => {
   it("renders the in-flight streaming message after the completed ones", () => {
     const session = mockSession([{ role: "assistant", content: [{ type: "text", text: "final part" }] }]);
     (session as any).state = { streamingMessage: { role: "assistant", content: [{ type: "text", text: "streaming part" }] } };
-    const viewer = new ConversationViewer(mockTui(60, 120), session, mockRecord({ status: "running" }), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(60, 120), session, mockRecord({ status: "running" }), undefined, theme as any, host());
     const out = plain(viewer.render(120));
     expect(out).toContain("final part");
     expect(out).toContain("streaming part");
@@ -405,7 +422,7 @@ describe("streaming assistant message", () => {
   it("shows the thinking placeholder while the streaming message is empty", () => {
     const session = mockSession([{ role: "assistant", content: [{ type: "text", text: "earlier done" }] }]);
     (session as any).state = { streamingMessage: { role: "assistant", content: [] } };
-    const viewer = new ConversationViewer(mockTui(60, 120), session, mockRecord({ status: "running" }), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(60, 120), session, mockRecord({ status: "running" }), undefined, theme as any, host());
     expect(plain(viewer.render(120))).toContain("✻ thinking…");
   });
 });
@@ -413,7 +430,7 @@ describe("streaming assistant message", () => {
 describe("viewer scrollBy (mouse wheel funnel)", () => {
   function tallViewer() {
     const messages = Array.from({ length: 60 }, (_, i) => ({ role: "user", content: `line ${i}` }));
-    const viewer = new ConversationViewer(mockTui(200, 120), mockSession(messages), mockRecord({ status: "completed" }), undefined, theme as any, vi.fn());
+    const viewer = new ConversationViewer(mockTui(200, 120), mockSession(messages), mockRecord({ status: "completed" }), undefined, theme as any, host(200));
     return viewer;
   }
 

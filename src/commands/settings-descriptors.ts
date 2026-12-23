@@ -51,8 +51,6 @@ import type {
   UIStyle,
   ViewerStyle,
 } from "../types.js";
-import type { AgentWidget } from "../ui/agent-widget.js";
-import type { FleetList } from "../ui/fleet-list.js";
 import {
   getWorktreeTimeoutSeconds,
   isWorktreeIsolationEnabled,
@@ -65,9 +63,9 @@ import {
 export interface SettingsMenuDeps {
   pi: ExtensionAPI;
   manager: AgentManager;
-  widget: AgentWidget;
-  fleet: FleetList;
   scheduler: SubagentScheduler;
+  /** Bind the scheduler to `ctx` — what re-enabling scheduling needs, since the tool spec only changes next session. */
+  startScheduler: (ctx: ExtensionCommandContext) => void;
   reloadCustomAgents: () => void;
   getStrictAgentFiles: () => boolean;
   setStrictAgentFiles: (b: boolean) => void;
@@ -196,7 +194,7 @@ export function notifyApplied(
   ctx.ui.notify(toast.message, toast.level);
 }
 
-export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
+const DESCRIPTORS = [
   {
     id: "maxConcurrent",
     label: "Max background concurrency",
@@ -363,7 +361,7 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
     },
   },
   {
-    id: "joinMode",
+    id: "defaultJoinMode",
     label: "Join mode",
     description: "smart = each completion at the parent's next boundary, as in Claude Code; group = one notification per turn's batch",
     getValues: () => ["smart", "group"],
@@ -402,7 +400,11 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
         return;
       }
       deps.setSchedulingEnabled(enabled);
-      if (!enabled) deps.scheduler.stop();
+      // Stopping is immediate; so is starting, or a disable → enable in one
+      // session would leave the spec advertising `schedule` while every call
+      // is refused until restart.
+      if (enabled) deps.startScheduler(ctx);
+      else deps.scheduler.stop();
       notifyApplied(
         ctx,
         `Scheduling ${enabled ? "enabled" : "disabled"}. Tool spec change takes effect on next pi session.`,
@@ -616,7 +618,7 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
     id: "showCost",
     label: "Show cost",
     description:
-      "Show an estimated `~$0.0042` beside subagent token counts in the widget, fleet view, results and notifications. Priced by pi from the model's rates — omitted entirely for a model it has no rates for.",
+      "Show an estimated `~$0.0042` beside subagent token counts in the fleet view, results and notifications. Priced by pi from the model's rates — omitted entirely for a model it has no rates for.",
     getCurrent: (deps) => (deps.isShowCostEnabled() ? "on" : "off"),
     apply: (value, ctx, deps) => {
       const enabled = value === "on";
@@ -628,7 +630,7 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
     id: "showModel",
     label: "Show model",
     description:
-      "Name the model driving each agent, and the thinking level it is running at, on the widget's running rows and the fleet view rows. The Agent tool result and the conversation viewer show the pair either way — this adds it where the rows are already dense.",
+      "Name the model driving each agent, and the thinking level it is running at, on the fleet view rows. The Agent tool result and the conversation viewer show the pair either way — this adds it where the rows are already dense.",
     getCurrent: (deps) => (deps.isShowModelEnabled() ? "on" : "off"),
     apply: (value, ctx, deps) => {
       const enabled = value === "on";
@@ -730,7 +732,12 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
       notifyApplied(ctx, `Tool description set to ${mode}. Takes effect on next pi session.`, deps);
     },
   },
-];
+] as const satisfies readonly SettingDescriptor[];
+
+/** Every descriptor id, as a literal union, for the coverage guard below. */
+type DescriptorId = (typeof DESCRIPTORS)[number]["id"];
+
+export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = DESCRIPTORS;
 
 export const SETTINGS_DESCRIPTORS_BY_ID = new Map<string, SettingDescriptor>(
   SETTINGS_DESCRIPTORS.map((d) => [d.id, d]),
@@ -739,3 +746,14 @@ export const SETTINGS_DESCRIPTORS_BY_ID = new Map<string, SettingDescriptor>(
 export const NUMERIC_SETTINGS_IDS = new Set<string>(
   SETTINGS_DESCRIPTORS.filter((d) => d.isNumeric).map((d) => d.id),
 );
+
+// Compile-time guard, the mirror of the snapshot guard above: every
+// SubagentsSettings key has a menu row, or is listed here as editable by hand
+// in subagents.json only. A new setting without either is invisible to the menu.
+type MenulessSettings = "uncutPromptProviders";
+type _NoMissingDescriptors =
+  Exclude<keyof SubagentsSettings, DescriptorId | MenulessSettings> extends never
+    ? true
+    : ["SETTINGS_DESCRIPTORS has no row for a SubagentsSettings key"];
+const _descriptorsCoverSettings: _NoMissingDescriptors = true;
+void _descriptorsCoverSettings;

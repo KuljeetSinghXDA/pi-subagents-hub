@@ -236,6 +236,25 @@ export function findLostAgentEntries(
   );
 }
 
+/**
+ * The latest persisted record of exactly `id` on the branch, paused or not,
+ * found from the end so a lookup for a recent agent stops early. RPC `get`
+ * reads through this: unlike {@link findAgentRecordEntry} it does not skip a
+ * paused snapshot or match handles, because an RPC caller holding an id wants
+ * whatever the session last said about it.
+ */
+export function findLatestAgentRecordEntryById(
+  entries: readonly SessionEntryLike[],
+  id: string,
+): AgentRecordEntryData | undefined {
+  for (let i = entries.length - 1; i >= 0; i--) {
+    const entry = entries[i];
+    if (entry.type !== "custom" || entry.customType !== AGENT_RECORD_ENTRY_TYPE) continue;
+    if (isAgentRecordEntryData(entry.data) && entry.data.id === id) return entry.data;
+  }
+  return undefined;
+}
+
 export function findAgentRecordEntry(
   ctx: ExtensionContext,
   id: string,

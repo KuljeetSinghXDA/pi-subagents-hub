@@ -55,8 +55,8 @@ layout arithmetic in a surface module.
   identity (cursor, state glyph, name); the detail pane owns the width. At 120
   columns a split row is `│ <18> │ <95> │`. `hubPaneGeometry` (the half split)
   is retired — it existed to fit the description/stats columns the narrow
-  roster no longer carries; the proportional `paneGeometry` stays exported for
-  the frame's own tests, with no production caller since the inspector retired.
+  roster no longer carries; the proportional `paneGeometry` it fed is
+  retired with it.
 - **The frame** — the top edge is `╭ Agents & Workflows ┬──…──╮`: the title
   names both kinds and exactly fills the master cell, and the `┬` is where the
   divider lands. The bottom edge mirrors it plain; the divider's `┴` sits in

@@ -7,7 +7,7 @@
  * `disableDefaults` lives in agent-types.ts: both entry points need it.
  */
 
-import { isModelInScope, type ModelRegistryRef, readEnabledModels, resolveEnabledModels } from "./enabled-models.js";
+import { isModelInScope, type ModelRegistryRef, resolveEnabledModelsForCwd } from "./enabled-models.js";
 
 /**
  * When enabled, subagent model choices are validated against `enabledModels`
@@ -52,7 +52,7 @@ export function checkModelScope(args: {
   const { model, cwd, modelRegistry, callerSupplied, agentLabel, modelInput } = args;
   if (!scopeModelsEnabled || !model) return { kind: "ok" };
 
-  const allowed = resolveEnabledModels(readEnabledModels(cwd), modelRegistry, cwd);
+  const allowed = resolveEnabledModelsForCwd(modelRegistry, cwd);
   if (!allowed || isModelInScope(model, allowed)) return { kind: "ok" };
 
   if (callerSupplied) {

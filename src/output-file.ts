@@ -37,6 +37,31 @@ export function encodeCwd(cwd: string): string {
     .replace(/^-+/, "");           // strip leading dashes (POSIX root, UNC)
 }
 
+/** The last shared root this process ensured; the path is constant in production. */
+let ensuredRoot: string | undefined;
+
+/**
+ * Create the shared root once with mode 0o700 (and fix an existing wide mode).
+ * A failure leaves the flag unset so the next spawn retries it.
+ */
+function ensureTaskRoot(root: string): void {
+  if (ensuredRoot === root) return;
+  try {
+    mkdirSync(root, { recursive: true, mode: 0o700 });
+    // chmod is a no-op on Windows and throws on some Windows filesystems.
+    // On Unix we still want to enforce 0o700 past umask, so only swallow on Windows.
+    try {
+      chmodSync(root, 0o700);
+    } catch (err) {
+      if (process.platform !== "win32") throw err;
+    }
+    ensuredRoot = root;
+  } catch (err) {
+    ensuredRoot = undefined;
+    throw err;
+  }
+}
+
 /**
  * The per-session scratch directory, created if missing.
  * Mirrors Claude Code's layout: /tmp/{prefix}-{uid}/{encoded-cwd}/{sessionId}/tasks
@@ -47,14 +72,7 @@ export function encodeCwd(cwd: string): string {
 export function sessionTaskDir(cwd: string, sessionId: string): string {
   const encoded = encodeCwd(cwd);
   const root = join(tmpdir(), `pi-subagents-${process.getuid?.() ?? 0}`);
-  mkdirSync(root, { recursive: true, mode: 0o700 });
-  // chmod is a no-op on Windows and throws on some Windows filesystems.
-  // On Unix we still want to enforce 0o700 past umask, so only swallow on Windows.
-  try {
-    chmodSync(root, 0o700);
-  } catch (err) {
-    if (process.platform !== "win32") throw err;
-  }
+  ensureTaskRoot(root);
   const dir = join(root, encoded, sessionId, "tasks");
   mkdirSync(dir, { recursive: true });
   return dir;

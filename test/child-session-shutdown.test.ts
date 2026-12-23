@@ -27,7 +27,7 @@ vi.mock("../src/worktree.js", () => ({
 }));
 
 import { runAgent } from "../src/agent-runner.js";
-import { pruneWorktrees } from "../src/worktree.js";
+import { createWorktree, pruneWorktrees } from "../src/worktree.js";
 
 const mockPi = {} as any;
 const mockCtx = { cwd: "/tmp" } as any;
@@ -44,7 +44,7 @@ function boundSession(emit: (...args: any[]) => any = vi.fn(async () => {})) {
 }
 
 /** Spawn one background agent that resolves with `session`, and wait for it to complete. */
-async function spawnCompleted(manager: AgentManager, session: any) {
+async function spawnCompleted(manager: AgentManager, session: any, extra: Record<string, unknown> = {}) {
   vi.mocked(runAgent).mockResolvedValue({
     responseText: "done",
     session,
@@ -54,7 +54,9 @@ async function spawnCompleted(manager: AgentManager, session: any) {
   const id = manager.spawn(mockPi, mockCtx, "general-purpose", "test", {
     description: "test",
     isBackground: true,
+    ...extra,
   });
+  await manager.awaitStartup(id);
   await manager.getRecord(id)!.promise;
   return id;
 }
@@ -63,8 +65,9 @@ describe("child session shutdown (#242)", () => {
   let manager: AgentManager;
 
   afterEach(async () => {
-    await manager?.dispose();
+    // Real timers first: dispose bounds its wait with a timer.
     vi.useRealTimers();
+    await manager?.dispose();
     vi.clearAllMocks();
   });
 
@@ -111,7 +114,13 @@ describe("child session shutdown (#242)", () => {
   it("quit is not hostage to a handler that never resolves", async () => {
     manager = new AgentManager();
     const session = boundSession(() => new Promise<void>(() => {}));
-    await spawnCompleted(manager, session);
+    vi.mocked(createWorktree).mockResolvedValueOnce({
+      path: "/wt/recorded",
+      branch: "pi-agent-test",
+      baseSha: "base",
+      workPath: "/wt/recorded",
+    });
+    await spawnCompleted(manager, session, { cwd: "/", isolation: "worktree" });
 
     vi.useFakeTimers();
     // `pi` is what reaches `pruneWorktrees` now that it shells out through

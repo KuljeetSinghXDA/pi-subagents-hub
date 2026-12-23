@@ -104,7 +104,7 @@ describe("refusing a schema no value could satisfy", () => {
     [
       "required without a properties entry",
       { type: "object", properties: { b: { type: "string" } }, required: ["a"] },
-      /has no properties entry/,
+      /neither properties nor patternProperties define/,
     ],
     [
       "required that additionalProperties forbids",
@@ -160,6 +160,28 @@ describe("refusing a schema no value could satisfy", () => {
       $defs: { thing: { type: "object", properties: { n: { type: "integer" } } } },
     };
     expect(compileJsonSchema(schema).ok).toBe(true);
+  });
+
+  it("accepts a required key that patternProperties defines", () => {
+    const schema = {
+      type: "object",
+      patternProperties: { "^x-": { type: "string" } },
+      required: ["x-id"],
+      additionalProperties: false,
+    };
+    expect(compileJsonSchema(schema).ok).toBe(true);
+  });
+
+  it("still refuses a required key no patternProperties regex matches", () => {
+    const schema = {
+      type: "object",
+      patternProperties: { "^x-": { type: "string" } },
+      required: ["y-id"],
+      additionalProperties: false,
+    };
+    const result = compileJsonSchema(schema);
+    expect(result.ok).toBe(false);
+    if (!result.ok) expect(result.message).toMatch(/neither properties nor patternProperties define/);
   });
 });
 

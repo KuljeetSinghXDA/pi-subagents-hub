@@ -203,39 +203,39 @@ export function makeSession(n: number) {
 // ---- Render harnesses ----
 
 /**
- * Drive `AgentWidget` the way pi does: capture the component factory the widget
- * registers, then render it. Returns the factory so a caller can render
- * repeatedly without paying for construction — `renderWidget()` is the
- * per-frame path, `update()` is the 80 ms-timer path, and they are separate
- * measurements.
+ * Drive `AgentWidget`'s status bar: the constructor takes the manager and a
+ * live ui-style getter, `update()` is the 80 ms-timer / call-site path, and
+ * `setStatus` is the only UI write it makes.
  */
 export function mountWidget(
   Widget: any,
   records: unknown[],
-  opts: { mode?: string; showCost?: boolean; showModel?: boolean } = {},
+  opts: { uiStyle?: string } = {},
 ) {
-  const widget = new Widget(
-    makeManager(records),
-    makeActivity(records as { id: string; toolUses: number }[]),
-    () => opts.mode ?? "all",
-    () => opts.showCost ?? false,
-    () => opts.showModel ?? false,
-  );
-  let factory: any;
+  let listAgentsCalls = 0;
+  const manager = {
+    ...makeManager(records),
+    listAgents: () => {
+      listAgentsCalls++;
+      return records;
+    },
+  };
+  const widget = new Widget(manager, () => opts.uiStyle ?? "pi");
+  let status: string | undefined;
+  let setStatusCalls = 0;
   widget.setUICtx({
-    setStatus: () => {},
-    setWidget: (_key: string, content: any) => { factory = content; },
+    setStatus: (_key: string, text: string | undefined) => {
+      status = text;
+      setStatusCalls++;
+    },
   });
   widget.update();
-  const tui = perfTui();
-  // Prime: invoking the factory once is what hands the widget its TUI handle, so
-  // `update()` afterwards takes the registered path (requestRender) it takes in
-  // production rather than the colder first-registration branch.
-  factory?.(tui, perfTheme).render();
   return {
     widget,
-    /** One frame. Returns the produced lines so a caller can assert on them. */
-    render: (): string[] => (factory ? factory(tui, perfTheme).render() : []),
+    get status() { return status; },
+    get listAgentsCalls() { return listAgentsCalls; },
+    get setStatusCalls() { return setStatusCalls; },
+    resetCounts: () => { listAgentsCalls = 0; setStatusCalls = 0; },
     update: () => widget.update(),
     dispose: () => widget.dispose?.(),
   };
@@ -263,7 +263,7 @@ export function mountFleet(FleetList: any, records: unknown[]) {
   };
 }
 
-/** Construct a `ConversationViewer` over a synthetic session. */
+/** Construct a `ConversationViewer` over a synthetic session in its embedded host. */
 export function mountViewer(
   Viewer: any,
   session: any,
@@ -275,11 +275,7 @@ export function mountViewer(
     record,
     undefined,
     perfTheme,
-    () => {},
-    undefined,
-    undefined,
-    undefined,
-    false,
+    { viewportRows: 34, onBack: () => {}, onUnhandledKey: () => false },
   );
   return viewer;
 }

@@ -22,7 +22,14 @@ import { escapeXml } from "../xml.js";
 import type { WorkflowRunEntryData } from "./entry.js";
 import type { WorkflowJournalEntry } from "./journal.js";
 import type { WorkflowMeta } from "./meta.js";
-import { buildPhaseGroups, collapse, elapsedMs, phaseLabel, stats, type WorkflowEntry, type WorkflowRunStatus } from "./progress.js";
+import {
+  buildPhaseGroupsFromCollapsed,
+  collapse,
+  elapsedMs,
+  phaseLabel,
+  type WorkflowEntry,
+  type WorkflowRunStatus,
+} from "./progress.js";
 import type { WorkflowControl, WorkflowRunResult } from "./runtime.js";
 
 /** `wf_` + hex, matching Claude Code's `^wf_[a-z0-9-]{6,}$` run ids. */
@@ -98,6 +105,8 @@ export interface WorkflowTask {
    * which for a thousand-agent run is real work in the render loop.
    */
   doneCount: number;
+  /** Agents that failed, cached like {@link doneCount} for the info summary. */
+  failedCount: number;
   /**
    * The run's active phases, as `Fixing (1/2)`.
    *
@@ -108,13 +117,6 @@ export interface WorkflowTask {
   phaseLabel: string;
   totalTokens: number;
   totalToolCalls: number;
-  logs: string[];
-
-  /**
-   * A park stopped this run: `/continue` re-runs it from its journal, so its
-   * own `Stopped` notification would only say what the resumed run says again.
-   */
-  parkStopped?: boolean;
 
   abortController: AbortController;
   startTime: number;
@@ -125,6 +127,8 @@ export interface WorkflowTask {
   /** The script's return value, once the run produced one. */
   value?: unknown;
   error?: string;
+  /** The settled result as text, computed once so notification builders share it. */
+  resultText?: string;
   /** `session_end`: killed by the session shutting down, not by the user. */
   stopReason?: "session_end";
 }
@@ -160,10 +164,10 @@ export function createWorkflowTask(init: {
     progressVersion: 0,
     agentCount: 0,
     doneCount: 0,
+    failedCount: 0,
     phaseLabel: "",
     totalTokens: 0,
     totalToolCalls: 0,
-    logs: [],
     abortController: new AbortController(),
     startTime: init.startTime ?? Date.now(),
     totalPausedMs: 0,
@@ -199,8 +203,8 @@ export function updateWorkflowProgressBatch(
   }
   task.progressVersion++;
 
-  const { agents, logs } = collapse(task.workflowProgress);
-  task.logs = logs;
+  const collapsed = collapse(task.workflowProgress);
+  const { agents } = collapsed;
   // `agentCount` is what the runtime has scheduled, which can lead what the log
   // has seen — never let a recompute walk it backwards.
   task.agentCount = Math.max(task.agentCount, agents.length);
@@ -208,16 +212,19 @@ export function updateWorkflowProgressBatch(
   let totalTokens = 0;
   let totalToolCalls = 0;
   let done = 0;
+  let failed = 0;
   for (const agent of agents) {
     totalTokens += agent.tokens ?? 0;
     totalToolCalls += agent.toolCalls ?? 0;
     // Counted off the collapsed agents, so a re-emitted row counts once.
     if (agent.state === "done") done++;
+    else if (agent.state === "error") failed++;
   }
   task.totalTokens = totalTokens;
   task.totalToolCalls = totalToolCalls;
   task.doneCount = done;
-  task.phaseLabel = phaseLabel(buildPhaseGroups(task.workflowProgress, task.meta?.phases));
+  task.failedCount = failed;
+  task.phaseLabel = phaseLabel(buildPhaseGroupsFromCollapsed(collapsed, task.meta?.phases));
 }
 
 /**
@@ -263,7 +270,8 @@ export function completeWorkflowTask(task: WorkflowTask, result: WorkflowRunResu
   task.value = result.value;
   task.error = result.error;
   task.endTime = Date.now();
-  persistLongResult(task);
+  task.resultText = computeWorkflowResultText(task);
+  persistLongResult(task, task.resultText);
 }
 /**
  * Keep the whole result when the notification can only carry its head.
@@ -272,9 +280,8 @@ export function completeWorkflowTask(task: WorkflowTask, result: WorkflowRunResu
  * value, so it cannot substitute for this: a result the script composed itself
  * would otherwise be recoverable only by re-running it.
  */
-function persistLongResult(task: WorkflowTask): void {
+function persistLongResult(task: WorkflowTask, text: string): void {
   if (task.journalPath === undefined) return;
-  const text = workflowResultText(task);
   if (text.length <= WORKFLOW_NOTIFICATION_RESULT_CAP) return;
   const path = join(dirname(task.journalPath), `${task.id}.workflow.result.txt`);
   try {
@@ -295,14 +302,19 @@ export function failWorkflowTask(task: WorkflowTask, error: string): void {
   task.status = "failed";
   task.error = error;
   task.endTime = Date.now();
+  task.resultText = error;
 }
 
-/** The run's outcome as text, for the notification and the LLM-facing result. */
-export function workflowResultText(task: WorkflowTask): string {
+function computeWorkflowResultText(task: WorkflowTask): string {
   if (task.error !== undefined) return task.error;
   if (task.value === undefined) return "No output.";
   if (typeof task.value === "string") return task.value;
   return JSON.stringify(task.value, null, 2);
+}
+
+/** The run's outcome as text, for the notification and the LLM-facing result. */
+export function workflowResultText(task: WorkflowTask): string {
+  return task.resultText ?? computeWorkflowResultText(task);
 }
 
 /**
@@ -367,6 +379,12 @@ export function resolveResumeTarget(
       message: `Workflow "${id}" is still running. Stop it from /agents → Workflows before resuming it.`,
     };
   }
+  if (prior.status === "paused") {
+    return {
+      ok: false,
+      message: `Workflow "${id}" is paused with a live worker. Resume or stop it from /agents → Workflows before resuming it from its journal.`,
+    };
+  }
   if (prior.journalPath === undefined) {
     return { ok: false, message: `Workflow "${id}" has no journal to resume from.` };
   }
@@ -381,13 +399,15 @@ export function resolveResumeTarget(
 }
 
 /** `<task-notification>`, in the same shape a finished background agent sends. */
-export function formatWorkflowNotification(task: WorkflowTask, now = Date.now()): string {
-  const totals = stats(task.workflowProgress, task.agentCount);
+export function formatWorkflowNotification(
+  task: WorkflowTask,
+  now = Date.now(),
+  result = workflowResultText(task),
+): string {
   const status =
     task.status === "completed" ? "Done"
     : task.status === "killed" ? "Stopped"
     : `Error: ${task.error ?? "unknown"}`;
-  const result = workflowResultText(task);
   const truncated = result.length > WORKFLOW_NOTIFICATION_RESULT_CAP;
   return [
     `<task-notification>`,
@@ -395,7 +415,7 @@ export function formatWorkflowNotification(task: WorkflowTask, now = Date.now())
     task.toolCallId ? `<tool-use-id>${escapeXml(task.toolCallId)}</tool-use-id>` : null,
     task.scriptPath ? `<script>${escapeXml(task.scriptPath)}</script>` : null,
     `<status>${escapeXml(status)}</status>`,
-    `<summary>Workflow "${escapeXml(task.workflowName ?? task.id)}" ${task.status} — ${totals.done}/${totals.total} agents${
+    `<summary>Workflow "${escapeXml(task.workflowName ?? task.id)}" ${task.status} — ${task.doneCount}/${task.agentCount} agents${
       task.replayedCount > 0 ? `, ${task.replayedCount} replayed from ${escapeXml(task.resumedFrom ?? "an earlier run")}` : ""
     }</summary>`,
     `<result>${escapeXml(truncated ? `${result.slice(0, WORKFLOW_NOTIFICATION_RESULT_CAP)}\n...(truncated)` : result)}</result>`,

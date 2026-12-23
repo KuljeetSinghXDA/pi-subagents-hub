@@ -127,6 +127,8 @@ describe("background completion notification wiring", () => {
       { deliverAs: "steer", triggerTurn: true },
     );
 
+    // Teardown under real timers: dispose bounds its wait with a timer.
+    vi.useRealTimers();
     await handlers.get("session_shutdown")?.();
   });
 
@@ -164,6 +166,8 @@ describe("background completion notification wiring", () => {
       { deliverAs: "steer", triggerTurn: true },
     );
 
+    // Teardown under real timers: dispose bounds its wait with a timer.
+    vi.useRealTimers();
     await handlers.get("session_shutdown")?.();
   });
 
@@ -185,6 +189,8 @@ describe("background completion notification wiring", () => {
 
     expect(pi.sendMessage).toHaveBeenCalledTimes(1);
 
+    // Teardown under real timers: dispose bounds its wait with a timer.
+    vi.useRealTimers();
     await handlers.get("session_shutdown")?.();
   });
 

@@ -185,7 +185,7 @@ function harness(
   };
 
   const manager = fakeManager(agents);
-  const fleet = new FleetList(manager, new Map(), undefined, undefined, opts.backgroundAction);
+  const fleet = new FleetList(manager, new Map(), undefined, opts.backgroundAction);
   fleet.setUICtx(ui);
   let workflows: FleetWorkflow[] = [];
   const openedWorkflows: string[] = [];
@@ -739,6 +739,49 @@ describe("FleetList navigation", () => {
     expect(h.render()).toEqual([]);
   });
 
+  it("reads the roster once per update", () => {
+    const listAgents = vi.fn(() => [makeRecord(), makeRecord({ id: "a2" })]);
+    const fleet = new FleetList({ listAgents, abort: () => true } as unknown as AgentManager, new Map());
+    fleet.setUICtx({
+      setWidget: () => {}, onTerminalInput: () => () => {}, getEditorText: () => "",
+      notify: () => {}, custom: (() => new Promise<undefined>(() => {})) as FleetUICtx["custom"],
+    });
+    listAgents.mockClear();
+    fleet.update();
+    expect(listAgents).toHaveBeenCalledTimes(1);
+    fleet.dispose();
+  });
+
+  it("suspends the refresh timer while dismissed, and resumes it on recall", () => {
+    vi.useFakeTimers();
+    try {
+      const agents = [makeRecord({ id: "a1" })];
+      const listAgents = vi.fn(() => agents);
+      const fleet = new FleetList({ listAgents, abort: () => true } as unknown as AgentManager, new Map());
+      fleet.setUICtx({
+        setWidget: () => {}, onTerminalInput: () => () => {}, getEditorText: () => "",
+        notify: () => {}, custom: (() => new Promise<undefined>(() => {})) as FleetUICtx["custom"],
+      });
+      fleet.update(); // visible → timer armed
+      vi.advanceTimersByTime(250);
+      expect(listAgents.mock.calls.length).toBeGreaterThan(1);
+
+      fleet.handleKey(DOWN); // activate
+      fleet.handleKey(RIGHT); // dismiss → hidden, timer suspended
+      listAgents.mockClear();
+      vi.advanceTimersByTime(1000);
+      expect(listAgents).not.toHaveBeenCalled();
+
+      fleet.handleKey(LEFT); // recall → update() resumes the timer
+      listAgents.mockClear();
+      vi.advanceTimersByTime(250);
+      expect(listAgents.mock.calls.length).toBeGreaterThan(0);
+      fleet.dispose();
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
   it("re-arms the refresh timer when the list is re-shown (toggle off→on)", () => {
     vi.useFakeTimers();
     try {
@@ -1114,7 +1157,7 @@ describe("FleetList model display", () => {
 
   /** A fleet over `records`, with `showModel` read live from `state.on`. */
   function mount(state: { on: boolean }, records = [makeRecord({ invocation: SONNET })]) {
-    const fleet = new FleetList(fakeManager(records), new Map(), () => false, undefined, undefined, undefined, undefined, () => state.on);
+    const fleet = new FleetList(fakeManager(records), new Map(), () => false, undefined, undefined, undefined, () => state.on);
     let factory: any;
     fleet.setUICtx({
       setWidget: (_k: string, c: any) => { factory = c; },

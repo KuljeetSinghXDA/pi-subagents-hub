@@ -19,7 +19,7 @@ import {
   journalKey,
   type WorkflowJournalGate,
 } from "./journal.js";
-import { type CompiledSchema, compileJsonSchema } from "./json-schema.js";
+import { type CompiledSchema, compileJsonSchema, type SchemaCompilation } from "./json-schema.js";
 import type { WorkflowAgentEntry, WorkflowEntry } from "./progress.js";
 import {
   type RunWorkflowOptions,
@@ -91,9 +91,16 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
   /* --- resume state ---------------------------------------------------- */
 
   const journalEntries = options.journal?.entries ?? [];
-  const journalResumes = journalEntries.some(entry => entry.resumed);
   const recordJournal = options.journal?.append;
-  const replayEngine = new WorkflowReplayEngine(journalEntries, journalResumes);
+  const replayEngine = new WorkflowReplayEngine(journalEntries);
+
+  /** Serialized schema → its compilation, shared by every agent that asks for it. */
+  const compiledSchemas = new Map<string, SchemaCompilation>();
+  // Bound once per run: the optional host methods are checked up front, so a
+  // capability the host lacks fails before an agent is spawned rather than
+  // after — a gate that never ran must not be mistaken for one that passed.
+  const runGate = host.runGate?.bind(host);
+  const resumeAgent = host.resumeAgent?.bind(host);
 
   /* --- live control ---------------------------------------------------- */
 
@@ -188,12 +195,6 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
     };
 
     async function handleAgent(callId: number, payload: AgentCallPayload): Promise<void> {
-      // Bound now: the optional methods are checked once, up front, so a
-      // capability the host lacks fails before an agent is spawned rather than
-      // after — a gate that never ran must not be mistaken for a gate that
-      // passed.
-      const runGate = host.runGate?.bind(host);
-      const resumeAgent = host.resumeAgent?.bind(host);
       if (payload.gate !== undefined && runGate === undefined) {
         respond(callId, false, undefined, "This workflow host cannot run gate commands.", true);
         return;
@@ -237,9 +238,19 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // is a script bug, so it is fatal like a typo'd resume label — folding it
       // into a null would surface as an agent that mysteriously returned
       // nothing, and it costs no model call to say so here.
+      let schemaJson: string | undefined;
       let compiledSchema: CompiledSchema | undefined;
       if (payload.schema !== undefined) {
-        const compilation = compileJsonSchema(payload.schema);
+        try {
+          schemaJson = JSON.stringify(payload.schema);
+        } catch {
+          // Left undefined; `compileJsonSchema` reports the non-serializable schema.
+        }
+        let compilation: SchemaCompilation | undefined = schemaJson !== undefined ? compiledSchemas.get(schemaJson) : undefined;
+        if (compilation === undefined) {
+          compilation = compileJsonSchema(payload.schema);
+          if (schemaJson !== undefined) compiledSchemas.set(schemaJson, compilation);
+        }
         if (!compilation.ok) {
           respond(callId, false, undefined, compilation.message, true);
           return;
@@ -289,9 +300,10 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
       // so the spread is narrowed rather than passed through.
       const keyInput: JournalKeyInput = {
         ...payload,
-        schema: payload.schema !== undefined ? JSON.stringify(payload.schema) : undefined,
+        schema: schemaJson,
       };
-      let replayed = replayEngine.match(payload.path, journalKey(keyInput), compiledSchema);
+      const key = journalKey(keyInput);
+      let replayed = replayEngine.match(payload.path, key, compiledSchema);
       if (replayed !== undefined) {
         const replayedText = replayed.text ?? "";
         const at = Date.now();
@@ -328,7 +340,6 @@ export async function runWorkflow(options: RunWorkflowOptions): Promise<Workflow
         return;
       }
 
-      const key = journalKey(keyInput);
       const resumeMark = payload.resume !== undefined ? ({ resumed: true } as const) : {};
 
       let tokens = 0;

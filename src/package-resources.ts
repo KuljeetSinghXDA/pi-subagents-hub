@@ -102,18 +102,6 @@ export interface PiPackage {
  */
 export type PackageGate = boolean | string[] | undefined;
 
-export interface PackageDiscoveryOptions {
-  /**
-   * Pi's project-trust state for `cwd`, from `ctx.isProjectTrusted()`. When
-   * false, `.pi/settings.json` is not read — so a package configured only by an
-   * untrusted project is invisible to us, exactly as it is to pi. Omitted falls
-   * back to the session state set by {@link setProjectTrusted}.
-   */
-  projectTrusted?: boolean;
-  /** Gate override. Omitted falls back to the session state for the kind. */
-  gate?: PackageGate;
-}
-
 // ---- Session state ----
 //
 // Held here rather than threaded through every caller, matching how the rest of
@@ -205,7 +193,10 @@ export function setProjectTrusted(trusted: boolean): void {
   invalidatePackageCache();
 }
 
-/** Reset every session-scoped value. Tests only — the extension never un-loads. */
+/**
+ * Test seam: resets every session-scoped value and drops the cache. The
+ * extension never un-loads, so production code has no caller.
+ */
 export function resetPackageState(): void {
   agentsGate = undefined;
   workflowsGate = undefined;
@@ -480,12 +471,13 @@ interface PackageOwner {
  * package's agent still takes effect immediately.
  *
  * Keyed by cwd because nested subagents load from `context.configCwd`, which is
- * not necessarily the main session's directory, and by the gate because a
- * settings change must not be served a stale allowlist.
+ * not necessarily the main session's directory, by the gate because a settings
+ * change must not be served a stale allowlist, and by kind because agents and
+ * workflows are gated separately: each entry resolves only that kind's paths
+ * and owning packages, so it never applies the other kind's gate.
  */
 interface CacheEntry {
-  agents: ResolvedResourcePaths;
-  workflows: ResolvedResourcePaths;
+  paths: ResolvedResourcePaths;
   /**
    * Every package the gate admitted, longest root first, so a path can be
    * traced back to the package that contributed it. Recorded during the scan
@@ -496,15 +488,13 @@ interface CacheEntry {
   owners: PackageOwner[];
 }
 
-/** A resolved-paths value with nothing in it. Fresh each call — callers get copies. */
+/** A resolved-paths value with nothing in it. Fresh per entry — callers get copies. */
 function emptyPaths(): ResolvedResourcePaths {
   return { dirs: [], files: [], excluded: new Set() };
 }
 
-/** A whole cache entry with nothing in it, for a gate that admits no package. */
-function emptyEntry(): CacheEntry {
-  return { agents: emptyPaths(), workflows: emptyPaths(), owners: [] };
-}
+/** Shared entry for a gate that admits no package; callers copy before handing out. */
+const EMPTY_ENTRY: CacheEntry = { paths: emptyPaths(), owners: [] };
 const cache = new Map<string, CacheEntry>();
 
 /** Drop the memoized package scan. Called on `/reload` and after settings changes. */
@@ -512,8 +502,13 @@ export function invalidatePackageCache(): void {
   cache.clear();
 }
 
-function scan(cwd: string, projectTrusted: boolean, gate: PackageGate): CacheEntry {
-  const entry = emptyEntry();
+function scan(
+  cwd: string,
+  projectTrusted: boolean,
+  gate: PackageGate,
+  kind: PackageResourceKind,
+): CacheEntry {
+  const entry: CacheEntry = { paths: emptyPaths(), owners: [] };
   for (const pkg of listPiPackages(cwd, projectTrusted)) {
     if (!packageAllowed(pkg, gate)) continue;
     // The root is normalized here, not at lookup time: the declared paths below
@@ -524,14 +519,12 @@ function scan(cwd: string, projectTrusted: boolean, gate: PackageGate): CacheEnt
     // settings source (`npm:@foo/bar@1.0.0`) is the last resort, which is what
     // pi itself falls back to when it labels a package-provided resource.
     entry.owners.push({ root: resolve(pkg.root), name: pkg.name ?? pkg.shortName ?? pkg.source });
-    for (const kind of ["agents", "workflows"] as const) {
-      const resolvedPaths = resolveDeclaredPaths(pkg.root, pkg.declared[kind], kind);
-      entry[kind].dirs.push(...resolvedPaths.dirs);
-      entry[kind].files.push(...resolvedPaths.files);
-      // One flat set across packages: an exclusion is an absolute path, so it
-      // can only ever match inside the package that wrote it.
-      for (const path of resolvedPaths.excluded) (entry[kind].excluded as Set<string>).add(path);
-    }
+    const resolvedPaths = resolveDeclaredPaths(pkg.root, pkg.declared[kind], kind);
+    entry.paths.dirs.push(...resolvedPaths.dirs);
+    entry.paths.files.push(...resolvedPaths.files);
+    // One flat set across packages: an exclusion is an absolute path, so it
+    // can only ever match inside the package that wrote it.
+    for (const path of resolvedPaths.excluded) (entry.paths.excluded as Set<string>).add(path);
   }
   // Longest root first, so a package installed inside another's `node_modules`
   // claims its own files rather than losing them to its host.
@@ -539,26 +532,26 @@ function scan(cwd: string, projectTrusted: boolean, gate: PackageGate): CacheEnt
   return entry;
 }
 
-function cacheEntryFor(cwd: string, kind: PackageResourceKind, opts: PackageDiscoveryOptions): CacheEntry {
-  const gate = opts.gate ?? (kind === "agents" ? agentsGate : workflowsGate);
+function cacheEntryFor(cwd: string, kind: PackageResourceKind): CacheEntry {
+  const gate = kind === "agents" ? agentsGate : workflowsGate;
   // An empty allowlist matches nothing, like `false` — see `sanitizePackageGate`
   // in settings.ts for why an empty array is kept rather than dropped.
-  if (gate === false || (Array.isArray(gate) && gate.length === 0)) return emptyEntry();
-  const projectTrusted = opts.projectTrusted ?? projectTrustedState;
+  if (gate === false || (Array.isArray(gate) && gate.length === 0)) return EMPTY_ENTRY;
+  const projectTrusted = projectTrustedState;
   // `\u0000` written as an escape, not a raw byte: a literal NUL makes this
   // whole file read as binary to grep, ripgrep and git, which silently drops
   // it from search results.
-  const key = `${cwd}\u0000${projectTrusted ? 1 : 0}\u0000${JSON.stringify(gate ?? true)}`;
+  const key = `${cwd}\u0000${projectTrusted ? 1 : 0}\u0000${kind}\u0000${JSON.stringify(gate ?? true)}`;
   let hit = cache.get(key);
   if (!hit) {
-    hit = scan(cwd, projectTrusted, gate);
+    hit = scan(cwd, projectTrusted, gate, kind);
     cache.set(key, hit);
   }
   return hit;
 }
 
-function resolved(cwd: string, kind: PackageResourceKind, opts: PackageDiscoveryOptions): ResolvedResourcePaths {
-  return cacheEntryFor(cwd, kind, opts)[kind];
+function resolved(cwd: string, kind: PackageResourceKind): ResolvedResourcePaths {
+  return cacheEntryFor(cwd, kind).paths;
 }
 
 /**
@@ -580,10 +573,9 @@ export function packageNameForPath(
   path: string,
   cwd: string,
   kind: PackageResourceKind = "agents",
-  opts: PackageDiscoveryOptions = {},
 ): string | undefined {
   const abs = resolve(path);
-  return cacheEntryFor(cwd, kind, opts).owners.find(
+  return cacheEntryFor(cwd, kind).owners.find(
     o => abs === o.root || abs.startsWith(o.root + sep),
   )?.name;
 }
@@ -592,15 +584,15 @@ export function packageNameForPath(
  * Directories of package-declared agent files, lowest-precedence first.
  * Fed to `loadCustomAgents` ahead of the global and project roots.
  */
-export function packageAgentDirs(cwd: string, opts: PackageDiscoveryOptions = {}): string[] {
+export function packageAgentDirs(cwd: string): string[] {
   // A copy: the cache holds this array for the rest of the session, so a caller
   // that sorted or spliced it would corrupt every later load.
-  return [...resolved(cwd, "agents", opts).dirs];
+  return [...resolved(cwd, "agents").dirs];
 }
 
 /** Individually declared agent `.md` files (a manifest entry naming a file, not a directory). */
-export function packageAgentFiles(cwd: string, opts: PackageDiscoveryOptions = {}): string[] {
-  return [...resolved(cwd, "agents", opts).files];
+export function packageAgentFiles(cwd: string): string[] {
+  return [...resolved(cwd, "agents").files];
 }
 
 /**
@@ -614,9 +606,8 @@ export function isPackageResourceExcluded(
   path: string,
   cwd: string,
   kind: PackageResourceKind,
-  opts: PackageDiscoveryOptions = {},
 ): boolean {
-  const excluded = resolved(cwd, kind, opts).excluded;
+  const excluded = resolved(cwd, kind).excluded;
   return excluded.size > 0 && excluded.has(realOrSelf(path));
 }
 
@@ -624,8 +615,8 @@ export function isPackageResourceExcluded(
  * Directories of package-declared workflow scripts, appended to
  * `savedWorkflowRoots` so a name resolves there last.
  */
-export function packageWorkflowDirs(cwd: string, opts: PackageDiscoveryOptions = {}): string[] {
-  return [...resolved(cwd, "workflows", opts).dirs];
+export function packageWorkflowDirs(cwd: string): string[] {
+  return [...resolved(cwd, "workflows").dirs];
 }
 
 /**
@@ -642,9 +633,9 @@ export function packageWorkflowDirs(cwd: string, opts: PackageDiscoveryOptions =
  * Later entries lose a name clash, so a package's own directory-sourced script
  * is not displaced by a file entry from a package resolved after it.
  */
-export function packageWorkflowFiles(cwd: string, opts: PackageDiscoveryOptions = {}): Map<string, string> {
+export function packageWorkflowFiles(cwd: string): Map<string, string> {
   const out = new Map<string, string>();
-  for (const path of resolved(cwd, "workflows", opts).files) {
+  for (const path of resolved(cwd, "workflows").files) {
     const name = basename(path, KIND_EXTENSION.workflows);
     if (!out.has(name)) out.set(name, path);
   }

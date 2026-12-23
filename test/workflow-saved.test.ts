@@ -15,6 +15,7 @@ import {
   setPackageWorkflowsGate,
   setProjectTrusted,
 } from "../src/package-resources.js";
+import { MAX_SCRIPT_LENGTH } from "../src/workflow/runtime.js";
 import {
   listSavedWorkflows,
   readSavedWorkflow,
@@ -193,6 +194,14 @@ describe("saved workflows on disk", () => {
       expect(result.ok === false && result.message).toContain("is not a workflow script");
     });
 
+    it("refuses a saved file over the script size limit instead of reading it", () => {
+      mkdirSync(projectRoot(), { recursive: true });
+      writeFileSync(join(projectRoot(), "huge.js"), "x".repeat(MAX_SCRIPT_LENGTH + 1));
+      const result = readSavedWorkflow("huge", tmpDir);
+      expect(result.ok).toBe(false);
+      expect(result.ok === false && result.message).toContain("too large");
+    });
+
     it("names the roots it searched, and the workflows that do exist", () => {
       write(projectRoot(), "other");
       const result = readSavedWorkflow("demo", tmpDir);
@@ -252,6 +261,16 @@ describe("saved workflows on disk", () => {
       // error rather than a discovery error.
       const path = write(join(tmpDir, "elsewhere"), "plain", "module.exports = 1\n");
       expect(resolveWorkflowSource({ scriptPath: path }, tmpDir).ok).toBe(true);
+    });
+
+    it("refuses a scriptPath over the script size limit", () => {
+      const dir = join(tmpDir, "elsewhere");
+      mkdirSync(dir, { recursive: true });
+      const path = join(dir, "huge.js");
+      writeFileSync(path, "x".repeat(MAX_SCRIPT_LENGTH + 1));
+      const result = resolveWorkflowSource({ scriptPath: path }, tmpDir);
+      expect(result.ok).toBe(false);
+      expect(result.ok === false && result.message).toContain("too large");
     });
 
     it("reports an unreadable scriptPath", () => {

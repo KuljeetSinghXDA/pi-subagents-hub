@@ -2,19 +2,21 @@ import { describe, expect, it } from "vitest";
 import type { WorkflowMeta } from "../src/workflow/meta.js";
 import {
   buildPhaseGroups,
+  buildPhaseGroupsFromCollapsed,
   collapse,
   currentPhaseIndex,
   displayState,
   elapsedMs,
+  flattenRunAgents,
   footerPhaseLabel,
   formatElapsed,
   formatElapsedCompact,
   gerund,
   header,
-  isLive,
   phaseLabel,
   sizeWarning,
   stats,
+  statsFromCollapsed,
   type WorkflowAgentEntry,
   type WorkflowEntry,
   type WorkflowRunStatus,
@@ -74,6 +76,24 @@ describe("collapse", () => {
   });
 });
 
+describe("collapsed-view helpers", () => {
+  it("derives groups, stats and the flat agent list from one collapse", () => {
+    const progress: WorkflowEntry[] = [
+      { type: "workflow_phase", index: 0, title: "Scan" },
+      { type: "workflow_phase", index: 1, title: "Fix" },
+      agentEntry({ index: 0, phaseIndex: 0, state: "done", tokens: 10 }),
+      agentEntry({ index: 1, phaseIndex: 1, state: "progress", tokens: 5 }),
+    ];
+    const collapsed = collapse(progress);
+    const declared: WorkflowMeta = { name: "w", description: "d", phases: [{ title: "Scan" }, { title: "Fix" }] };
+    const groups = buildPhaseGroupsFromCollapsed(collapsed, declared.phases);
+
+    expect(groups).toEqual(buildPhaseGroups(progress, declared.phases));
+    expect(statsFromCollapsed(collapsed, 3)).toEqual(stats(progress, 3));
+    expect(flattenRunAgents(groups).map(agent => agent.index)).toEqual([0, 1]);
+  });
+});
+
 describe("displayState", () => {
   const cases: [string, Partial<WorkflowAgentEntry>, WorkflowRunStatus, string][] = [
     ["done wins outright", { state: "done" }, "running", "done"],
@@ -107,15 +127,6 @@ describe("displayState", () => {
   it("a parked run's settled rows keep their outcome", () => {
     expect(displayState(agentEntry({ index: 0, state: "done" }), "paused")).toBe("done");
     expect(displayState(agentEntry({ index: 0, state: "error" }), "paused")).toBe("failed");
-  });
-});
-
-describe("isLive", () => {
-  it("is true only for start and progress", () => {
-    expect(isLive(agentEntry({ index: 0, state: "start" }))).toBe(true);
-    expect(isLive(agentEntry({ index: 0, state: "progress" }))).toBe(true);
-    expect(isLive(agentEntry({ index: 0, state: "done" }))).toBe(false);
-    expect(isLive(agentEntry({ index: 0, state: "error" }))).toBe(false);
   });
 });
 
@@ -165,6 +176,11 @@ describe("phaseLabel", () => {
   it("is empty when nothing is running", () => {
     expect(phaseLabel([])).toBe("");
     expect(phaseLabel([group("Scan", "done"), group("Fix", "failed")])).toBe("");
+  });
+
+  it("does not gerundize the synthetic Agents group of an unphased run", () => {
+    const groups = buildPhaseGroups([unphasedEntry(0, { state: "progress" })]);
+    expect(phaseLabel(groups)).toBe("Agents (1/1)");
   });
 });
 
@@ -373,27 +389,6 @@ describe("stats", () => {
     // A fan-out reports its size before its agents emit anything.
     const result = stats([agentEntry({ index: 0, state: "done" })], 7);
     expect(result.total).toBe(7);
-    expect(result.complete).toBe(false);
-  });
-
-  it("is complete only when nothing is live and every scheduled agent settled", () => {
-    const result = stats(
-      [agentEntry({ index: 0, state: "done" }), agentEntry({ index: 1, state: "error" })],
-      2,
-    );
-    expect(result.complete).toBe(true);
-  });
-
-  it("is not complete when an agent is still live", () => {
-    const result = stats([
-      agentEntry({ index: 0, state: "done" }),
-      agentEntry({ index: 1, state: "progress" }),
-    ]);
-    expect(result.complete).toBe(false);
-  });
-
-  it("is not complete for an empty log", () => {
-    expect(stats([]).complete).toBe(false);
   });
 
   it("ignores log and phase entries", () => {
@@ -581,6 +576,12 @@ describe("gerund", () => {
   it("does not double a final w, x or y", () => {
     expect(gerund("saw")).toBe("sawing");
     expect(gerund("fix")).toBe("fixing");
+  });
+
+  it("leaves plural titles ending in s alone", () => {
+    expect(gerund("Agents")).toBe("Agents");
+    expect(gerund("Tests")).toBe("Tests");
+    expect(gerund("Checks")).toBe("Checks");
   });
 });
 

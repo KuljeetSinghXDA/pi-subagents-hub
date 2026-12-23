@@ -1,7 +1,6 @@
 import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import {
-  ASCII_GLYPHS,
   agentStatSegments,
   formatModel,
   formatThinking,
@@ -317,34 +316,6 @@ describe("stat segments", () => {
       .map(l => l.indexOf(" · "));
     expect(columns).toHaveLength(2);
     expect(columns[0]).toBe(columns[1]);
-  });
-});
-
-describe("ASCII fallback tier", () => {
-  it("swaps the tick and cross for √ and ×", () => {
-    const lines = card({
-      ascii: true,
-      progress: [
-        agentEntry({ index: 0, label: "done", state: "done" }),
-        agentEntry({ index: 1, label: "failed", state: "error" }),
-      ],
-    });
-    const joined = lines.join("\n");
-    expect(joined).toContain("√ done");
-    expect(joined).toContain("× failed");
-    expect(joined).not.toContain("✔");
-    expect(joined).not.toContain("✘");
-  });
-
-  it("swaps the box drawing too, keeping each glyph's column width", () => {
-    const joined = card({
-      ascii: true,
-      progress: [agentEntry({ index: 0, label: "x" })],
-    }).join("\n");
-    expect(joined).not.toMatch(/[╭╰├└│⎿▸⟳]/);
-    for (const key of ["groupTop", "groupBottom", "branch", "lastBranch", "running", "tick", "cross"] as const) {
-      expect(visibleWidth(ASCII_GLYPHS[key])).toBeGreaterThan(0);
-    }
   });
 });
 

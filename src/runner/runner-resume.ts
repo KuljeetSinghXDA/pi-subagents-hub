@@ -14,7 +14,7 @@ import {
   observeRun,
   setSessionAbortHandler,
 } from "./runner-helpers.js";
-import { normalizeMaxTurns, resolveEffectiveMaxTurns } from "./runner-settings.js";
+import { normalizeMaxTurns, resolveMaxTurns } from "./runner-settings.js";
 import type { ResumeAgentOptions, RunResult } from "./runner-types.js";
 
 /**
@@ -49,7 +49,7 @@ export async function resumeAgent(
   // consult the process-global registry and ignore the caller's.
   const maxTurns = options.maxTurnsResolved
     ? normalizeMaxTurns(options.maxTurns)
-    : resolveEffectiveMaxTurns(options.type, options.maxTurns);
+    : resolveMaxTurns(options.type, { explicit: options.maxTurns, resume: true });
   const run = observeRun(session, { ...options, maxTurns });
 
   let failure: string | undefined;

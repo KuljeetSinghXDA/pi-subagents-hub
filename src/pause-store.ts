@@ -94,8 +94,6 @@ export interface PausedAgentEntry {
 export interface PausedMainTurn {
   parked: boolean;
   pendingTools: number;
-  /** Set when a gate closure marked the pending calls (not used by the default flow). */
-  cancelled?: boolean;
   /** Multi-window guard for the non-idempotent shadow continuation. */
   claim: { pid: number; at: string };
   pausedAt: string;
@@ -235,14 +233,31 @@ export function resolvePauseManifestPath(cwd: string, sessionId: string): string
   return canonical;
 }
 
+/** What the manifest holds, as {@link PauseStore.snapshot} returns it. */
+export interface PauseStoreSnapshot {
+  entries: PausedAgentEntry[];
+  mainTurn?: PausedMainTurn;
+  workflows: PausedWorkflowEntry[];
+}
+
 export class PauseStore {
   private filePath: string;
+  /** The file's text as last read or written, so an unchanged rewrite can be skipped. */
+  private raw: string | undefined;
 
   constructor(filePath: string) {
     this.filePath = filePath;
   }
 
-  /** Read the manifest from disk. Silent on parse errors — next write rewrites. */
+  /**
+   * The whole manifest in one read. Prefer this over several accessors in a
+   * row: each accessor re-reads and re-parses the file.
+   */
+  snapshot(): PauseStoreSnapshot {
+    return this.read();
+  }
+
+  /** Read the manifest's agent rows from disk. Silent on parse errors — next write rewrites. */
   list(): PausedAgentEntry[] {
     return this.read().entries;
   }
@@ -263,16 +278,7 @@ export class PauseStore {
    * file.
    */
   setMainTurn(turn: PausedMainTurn | undefined): void {
-    const current = this.read();
-    if (!turn) {
-      if (!current.entries.length && !current.workflows.length) {
-        this.clear();
-        return;
-      }
-      this.write(current.entries, undefined, current.workflows);
-      return;
-    }
-    this.write(current.entries, turn, current.workflows);
+    this.mutate((current) => ({ ...current, mainTurn: turn }));
   }
 
   /**
@@ -282,12 +288,7 @@ export class PauseStore {
    * file.
    */
   replace(entries: PausedAgentEntry[]): void {
-    const { mainTurn, workflows } = this.read();
-    if (entries.length === 0 && workflows.length === 0 && !mainTurn) {
-      this.clear();
-      return;
-    }
-    this.write(entries, mainTurn, workflows);
+    this.mutate((current) => ({ ...current, entries }));
   }
 
   /**
@@ -295,12 +296,7 @@ export class PauseStore {
    * main turn — the mirror of {@link replace} for the workflow collection.
    */
   replaceWorkflows(workflows: PausedWorkflowEntry[]): void {
-    const { entries, mainTurn } = this.read();
-    if (entries.length === 0 && workflows.length === 0 && !mainTurn) {
-      this.clear();
-      return;
-    }
-    this.write(entries, mainTurn, workflows);
+    this.mutate((current) => ({ ...current, workflows }));
   }
 
   /**
@@ -308,23 +304,34 @@ export class PauseStore {
    * main turn. Clears the file when all three are empty.
    */
   replaceBoth(entries: PausedAgentEntry[], workflows: PausedWorkflowEntry[]): void {
-    const { mainTurn } = this.read();
-    if (entries.length === 0 && workflows.length === 0 && !mainTurn) {
+    this.mutate((current) => ({ ...current, entries, workflows }));
+  }
+
+  /**
+   * Read, apply one change, and write back — the shape every mutator shares.
+   * Nothing left clears the file; a snapshot that serializes to the text already
+   * on disk is not rewritten, which is what keeps the per-settle manifest sync
+   * from touching the file when no pause state changed.
+   */
+  private mutate(change: (current: PauseStoreSnapshot) => PauseStoreSnapshot): void {
+    const next = change(this.read());
+    if (next.entries.length === 0 && next.workflows.length === 0 && !next.mainTurn) {
       this.clear();
       return;
     }
-    this.write(entries, mainTurn, workflows);
+    this.write(next.entries, next.mainTurn, next.workflows);
   }
 
   /** Read rows and main turn tolerantly: v1/v2 files, garbage and all. */
-  private read(): {
-    entries: PausedAgentEntry[];
-    mainTurn?: PausedMainTurn;
-    workflows: PausedWorkflowEntry[];
-  } {
-    if (!existsSync(this.filePath)) return { entries: [], workflows: [] };
+  private read(): PauseStoreSnapshot {
+    if (!existsSync(this.filePath)) {
+      this.raw = undefined;
+      return { entries: [], workflows: [] };
+    }
     try {
-      const data: Partial<PauseStoreData> = JSON.parse(readFileSync(this.filePath, "utf-8"));
+      const text = readFileSync(this.filePath, "utf-8");
+      const data: Partial<PauseStoreData> = JSON.parse(text);
+      this.raw = text;
       return {
         entries: data.entries ?? [],
         mainTurn: data.mainTurn,
@@ -341,20 +348,24 @@ export class PauseStore {
     mainTurn: PausedMainTurn | undefined,
     workflows: PausedWorkflowEntry[],
   ): void {
-    mkdirSync(dirname(this.filePath), { recursive: true });
     const data: PauseStoreData = {
       version: 3,
       entries,
       ...(mainTurn ? { mainTurn } : {}),
       ...(workflows.length > 0 ? { workflows } : {}),
     };
+    const json = JSON.stringify(data, null, 2);
+    if (json === this.raw) return;
+    mkdirSync(dirname(this.filePath), { recursive: true });
     const tmp = this.filePath + ".tmp";
-    writeFileSync(tmp, JSON.stringify(data, null, 2));
+    writeFileSync(tmp, json);
     renameSync(tmp, this.filePath);
+    this.raw = json;
   }
 
   /** Delete the backing file. */
   clear(): void {
+    this.raw = undefined;
     try {
       unlinkSync(this.filePath);
     } catch {

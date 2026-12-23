@@ -149,13 +149,6 @@ describe("SubagentScheduler — lifecycle", () => {
     expect(pi.events.emit).toHaveBeenCalledWith("subagents:scheduled", expect.objectContaining({ type: "removed", jobId: job.id }));
   });
 
-  it("updateJob({enabled: false}) unschedules but keeps the record", () => {
-    const job = scheduler.addJob({ name: "j1", description: "x", schedule: "1h", subagent_type: "general-purpose", prompt: "p" });
-    scheduler.updateJob(job.id, { enabled: false });
-    expect(scheduler.list()[0].enabled).toBe(false);
-    expect(scheduler.getNextRun(job.id)).toBeUndefined();
-  });
-
   // Regression: getNextRun on a freshly-created interval used to return undefined
   // (the lastRun-based branch needs lastRun, which is undefined before first fire),
   // surfacing as "Next run: (unknown)" in the agent's create-response.
@@ -180,7 +173,7 @@ describe("SubagentScheduler — lifecycle", () => {
       subagent_type: "general-purpose", prompt: "p",
     });
     const lastRun = new Date(Date.now() - 30 * 60_000).toISOString(); // 30m ago
-    scheduler.updateJob(job.id, { lastRun });
+    store.update(job.id, { lastRun });
     const next = scheduler.getNextRun(job.id);
     expect(next).toBe(new Date(new Date(lastRun).getTime() + 3_600_000).toISOString());
   });
@@ -342,6 +335,7 @@ describe("SubagentScheduler — fire path", () => {
     expect(manager.spawn).not.toHaveBeenCalled();
     const stored = store.get(job.id);
     expect(stored?.lastStatus).toBe("error");
+    expect(stored?.runCount).toBe(1);
     // Pin WHY it failed — "didn't spawn" alone would be satisfied by any
     // unrelated pre-spawn throw.
     expect(pi.events.emit).toHaveBeenCalledWith(
@@ -421,7 +415,9 @@ describe("SubagentScheduler — fire path", () => {
       name: "off", description: "x", schedule: "1s",
       subagent_type: "general-purpose", prompt: "x",
     });
-    scheduler.updateJob(job.id, { enabled: false });
+    scheduler.stop();
+    store.update(job.id, { enabled: false });
+    scheduler.start(pi, ctx, manager, store);
     vi.advanceTimersByTime(5_000);
     expect(manager.spawn).toHaveBeenCalledTimes(0);
   });
@@ -446,7 +442,11 @@ describe("SubagentScheduler — fire path", () => {
     vi.advanceTimersByTime(2_000);
 
     // Update is synchronous in the spawn-throw path
-    expect(scheduler.list().find(j => j.id === job.id)?.lastStatus).toBe("error");
+    const stored = scheduler.list().find(j => j.id === job.id);
+    expect(stored?.lastStatus).toBe("error");
+    // Fire-time failures move the same counters as completion-time ones.
+    expect(stored?.runCount).toBe(1);
+    expect(stored?.lastRun).toBeDefined();
     expect(pi.events.emit).toHaveBeenCalledWith("subagents:scheduled", expect.objectContaining({
       type: "error", jobId: job.id, error: "no slots",
     }));

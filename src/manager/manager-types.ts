@@ -54,6 +54,9 @@ export const MAX_TOMBSTONES = 100;
 /** Best-effort ceiling on one child's shutdown handlers. */
 export const CHILD_SHUTDOWN_TIMEOUT_MS = 3_000;
 
+/** Best-effort ceiling on awaiting in-flight runs and worktree prune during dispose. */
+export const DISPOSE_AWAIT_TIMEOUT_MS = 3_000;
+
 /**
  * Validate a caller-supplied SpawnOptions.cwd.
  */
@@ -214,6 +217,23 @@ export function countToolUse(record: AgentRecord, activity: ToolActivity): void 
   if (activity.toolCallId && record.seenToolCalls.has(activity.toolCallId)) return;
   record.toolUses++;
   if (activity.toolCallId) record.seenToolCalls.add(activity.toolCallId);
+}
+
+/** Attach a start promise to a queued record; the returned release resolves and clears it. */
+export function armStartGate(record: AgentRecord): () => void {
+  let release!: () => void;
+  record.startGate = new Promise<void>(resolve => { release = resolve; });
+  return () => {
+    record.startGate = undefined;
+    release();
+  };
+}
+
+/** Drop open and delivered questions: a dead run will never answer them. */
+export function dropOpenQuestions(record: AgentRecord): void {
+  for (const q of record.questions ?? []) {
+    if (q.state === "open" || q.state === "delivered") q.state = "dropped";
+  }
 }
 
 /** One entry in the shared two-pool spawn queue. */

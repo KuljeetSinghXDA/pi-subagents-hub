@@ -2,7 +2,7 @@
  * custom-agents.ts — Load user-defined agents from project (.pi/agents/, plus the shared .agents/agents/ workspace) and global ($PI_CODING_AGENT_DIR/agents/, default ~/.pi/agent/agents/) locations, plus any installed pi package that declares them (see package-resources.ts).
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { existsSync, readdirSync, readFileSync, type Stats, statSync } from "node:fs";
 import { basename, join } from "node:path";
 import { getAgentDir, parseFrontmatter } from "@earendil-works/pi-coding-agent";
 import { BUILTIN_TOOL_NAMES } from "./agent-types.js";
@@ -113,7 +113,9 @@ function loadFromDir(
 
   let files: string[];
   try {
-    files = readdirSync(dir).filter(f => f.endsWith(".md"));
+    // Sorted so "later file wins" for a declared-name clash is deterministic
+    // rather than whatever order the filesystem returns.
+    files = readdirSync(dir).filter(f => f.endsWith(".md")).sort();
   } catch {
     return;
   }
@@ -125,6 +127,21 @@ function loadFromDir(
   }
 }
 
+interface CachedAgentFile {
+  mtimeMs: number;
+  size: number;
+  source: AgentSource;
+  config: AgentConfig;
+}
+
+/**
+ * Parsed agent configs keyed by file path. The per-`Agent`-call reload is
+ * deliberate — a new or edited `.md` takes effect without a restart — but an
+ * unchanged file must not be re-read and re-parsed on every spawn. `mtimeMs` +
+ * `size` catch an edit; a differing signature drops the entry and reparses.
+ */
+const agentFileCache = new Map<string, CachedAgentFile>();
+
 /**
  * Load one agent file into the map.
  *
@@ -135,14 +152,32 @@ function loadFromDir(
 function loadOneFile(path: string, agents: Map<string, AgentConfig>, source: AgentSource, strict: boolean): void {
   const filenameType = basename(path, ".md");
 
+  // One stat per file per load: it feeds the package size guard and the cache
+  // signature below.
+  let stat: Stats | undefined;
+  try {
+    stat = statSync(path);
+  } catch {
+    // Fall through: readAgentFile reports the missing/unreadable file.
+  }
+
   // Package files are third-party content read on every `Agent` call, so a
   // pathological one is skipped rather than pulled into the session. Claude
   // Code applies the same 1 MB ceiling to plugin-provided agents. Local files
-  // are the user's own and stay unbounded, as they always have been.
-  if (source === "package" && !withinSizeLimit(path)) {
+  // are the user's own and stay unbounded, as they always have been. A stat
+  // failure counts as "not within", because the alternative is reading
+  // something we could not describe.
+  if (source === "package" && !(stat?.isFile() && stat.size <= MAX_PACKAGE_RESOURCE_BYTES)) {
     warnIfNew(`Skipping package agent ${path}: not a regular file, or larger than ${MAX_PACKAGE_RESOURCE_BYTES} bytes.`);
     return;
   }
+
+  const cached = agentFileCache.get(path);
+  if (cached && stat && cached.source === source && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    agents.set(cached.config.name, cached.config);
+    return;
+  }
+  if (cached) agentFileCache.delete(path);
 
   // `strict` is deliberately not passed for a package file. Failing activation
   // over a broken agent file is right for a checked-in `.pi/agents/` — the point
@@ -182,7 +217,7 @@ function loadOneFile(path: string, agents: Map<string, AgentConfig>, source: Age
 
   const { builtinToolNames, extSelectors, mcpToolPatterns } = parseToolsField(fm.tools);
 
-  agents.set(name, {
+  const config: AgentConfig = {
     name,
     // Only `display_name` now: `name` is the type, and `getConfig` already
     // falls back to the type when no label is set — so a Claude Code file
@@ -225,24 +260,9 @@ function loadOneFile(path: string, agents: Map<string, AgentConfig>, source: Age
     enabled: fm.enabled !== false,  // default true; explicitly false disables
     source,
     sourcePath: path,
-  });
-}
-
-/**
- * True when `path` is a regular file within the package-resource size ceiling.
- *
- * Only applied to package-provided files: they arrive from a third party and are
- * re-read on every `Agent` call, so a 500 MB `.md` — or a fifo that never ends —
- * must not be reachable from a spawn. A stat failure counts as "not within",
- * because the alternative is reading something we could not describe.
- */
-function withinSizeLimit(path: string): boolean {
-  try {
-    const stat = statSync(path);
-    return stat.isFile() && stat.size <= MAX_PACKAGE_RESOURCE_BYTES;
-  } catch {
-    return false;
-  }
+  };
+  if (stat) agentFileCache.set(path, { mtimeMs: stat.mtimeMs, size: stat.size, source, config });
+  agents.set(name, config);
 }
 
 /**

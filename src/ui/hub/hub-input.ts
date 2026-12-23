@@ -8,7 +8,7 @@ import { currentPhaseIndex, type PhaseGroup, type WorkflowAgentEntry } from "../
 import type { ConversationViewer } from "../conversation-viewer.js";
 import { copyRecordResult } from "../copy-result.js";
 import type { FleetWorkflow } from "../fleet-list.js";
-import { parseMouseInput, parseTerminalMouseEvents, type TerminalMouseEvent } from "../terminal-mouse.js";
+import { parseTerminalMouseEvents, type TerminalMouseEvent } from "../terminal-mouse.js";
 import { runGroups } from "./hub-panes.js";
 import {
   type AgentHubDeps,
@@ -71,11 +71,15 @@ export interface AgentHubInputHost {
 }
 
 export function dispatchHubInput(host: AgentHubInputHost, data: string): void {
-  const mouse = parseMouseInput(data);
-  if (mouse.sawMouse) {
-    if (mouse.wheelDelta !== 0) host.applyWheel(mouse.wheelDelta);
+  const mouseEvents = parseTerminalMouseEvents(data);
+  if (mouseEvents.length > 0) {
+    let wheelDelta = 0;
+    for (const ev of mouseEvents) {
+      if (ev.type === "wheel") wheelDelta += ev.wheelDelta ?? 0;
+    }
+    if (wheelDelta !== 0) host.applyWheel(wheelDelta);
     if (host.handleTerminalMouseEvent) {
-      for (const ev of parseTerminalMouseEvents(data)) {
+      for (const ev of mouseEvents) {
         if (ev.type !== "wheel") host.handleTerminalMouseEvent(ev);
       }
     }
@@ -258,11 +262,14 @@ function enterPage(host: AgentHubInputHost, items: HubEntry[]): void {
       host.focusRunAgentIndex = undefined;
       host.runItemSel = currentPhaseIndex(runGroups(host as any, entry.workflow.id));
       host.page = "W";
+      host.view = "table";
       host.requestRender();
       return;
     }
-    if (host.stackedMode() && (entry?.kind === "agent" || host.focusedRecord())) {
-      host.detailOpen = true;
+    const detail = host.stackedMode() && (entry?.kind === "agent" || host.focusedRecord());
+    if (host.view === "activity" || detail) {
+      host.view = "table";
+      if (detail) host.detailOpen = true;
       host.requestRender();
     }
     return;

@@ -21,8 +21,8 @@ describe("sourceIndicator", () => {
     expect(sourceIndicator(cfg({ source: "project" }))).toBe("•  ");
     expect(sourceIndicator(cfg({ source: "global" }))).toBe("◦  ");
     expect(sourceIndicator(cfg({ source: "package" }))).toBe("▪  ");
-    // A default leaves `source` undefined — the "default" member of the union is
-    // never assigned — so it must fall through to blank, not to some badge.
+    // A default leaves `source` undefined — defaults carry only `isDefault` —
+    // so it must fall through to blank, not to some badge.
     expect(sourceIndicator(cfg({ isDefault: true }))).toBe("   ");
     expect(sourceIndicator(undefined)).toBe("   ");
   });

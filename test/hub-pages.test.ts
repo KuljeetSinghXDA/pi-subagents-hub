@@ -592,7 +592,7 @@ describe("page footers, headers and esc", () => {
     h.open();
     const agentFooter = h.frame().join("\n");
     expect(agentFooter).toContain("x stop");
-    expect(agentFooter).toContain("m md");
+    expect(agentFooter).not.toContain("m md");
     expect(agentFooter).toContain("Esc close");
     // The conversation is already the pane: there is no descent to advertise.
     expect(agentFooter).not.toContain("⏎ transcript");
@@ -710,7 +710,7 @@ describe("the footer band", () => {
     const { left, gap, right } = slots(bandOf(frame));
     // The roster page's pane is the conversation, so the band is the
     // transcript's — with `Esc close`, because R is the window's top page.
-    expect(left).toBe("Enter steer · x stop · m md");
+    expect(left).toBe("Enter steer · x stop");
     expect(gap).toBeGreaterThanOrEqual(2);
     // The full-screen twin would give the popup, so that is the twin it names.
     expect(right).toBe("PgUp/PgDn · j scroll · o expand · l log · p pause · c copy · f popup · Esc close");
@@ -729,11 +729,11 @@ describe("the footer band", () => {
     h.open();
     const { left, right } = slots(bandOf(h.frame()));
     // The readout drops first, exactly as it does on the run-agent page.
-    expect(left).toBe("Enter steer · x stop · m md");
+    expect(left).toBe("Enter steer · x stop");
     expect(right).toBe("PgUp/PgDn · j scroll · o expand · l log · p pause · c copy · f popup · Esc close");
   });
 
-  it("TD: the expanded call swaps `m md` for `c copy diff` and drops `o expand`", () => {
+  it("TD: the expanded call adds `c copy diff` and drops `o expand`", () => {
     const h = harness([makeRecord({ id: "a1" })], { workflows });
     h.open(); // R — its pane is the transcript
     h.frame(); // the viewer builds on the first render
@@ -762,7 +762,8 @@ describe("the footer band", () => {
     // The alias toggles both ways.
     viaO.press("o");
     expect(slots(bandOf(viaO.frame())).right).toContain("o expand");
-    expect(slots(bandOf(viaO.frame())).left).toContain("m md");
+    expect(slots(bandOf(viaO.frame())).left).toContain("x stop");
+    expect(slots(bandOf(viaO.frame())).left).not.toContain("c copy diff");
   });
 
   it("SL: the log's readout rides the left slot, the page's keys the right", () => {
@@ -1149,7 +1150,7 @@ describe("P8 — the footer band", () => {
     while (content[end] === " ") end++;
     return { left: content.slice(0, at), gap: end - at, right: content.slice(end) };
   };
-  const R_LEFT = ["Enter steer", "x stop", "m md"];
+  const R_LEFT = ["Enter steer", "x stop"];
   const R_RIGHT = ["PgUp/PgDn", "j scroll", "o expand", "l log", "p pause", "c copy", "f popup", "Esc close"];
 
   it("drops whole hints only, in the spec's order, as the band narrows", () => {

@@ -6,7 +6,7 @@ import { SessionManager } from "@earendil-works/pi-coding-agent";
 import { MemoryStorage } from "@earendil-works/pi-durable";
 import { describe, expect, it, vi } from "vitest";
 import { runAgent } from "../src/agent-runner.js";
-import { runDurableAgent } from "../src/runner/durable-runner.js";
+import { runAgent as runDurableAgent } from "../src/runner/runner-session.js";
 
 function createMockCtx(): ExtensionContext {
   return {

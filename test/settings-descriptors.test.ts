@@ -24,9 +24,8 @@ function makeMockDeps(): SettingsMenuDeps {
       getMaxConcurrentNested: vi.fn(() => 10),
       setMaxConcurrentNested: vi.fn(),
     } as any,
-    widget: {} as any,
-    fleet: {} as any,
     scheduler: { stop: vi.fn() } as any,
+    startScheduler: vi.fn(),
     reloadCustomAgents: vi.fn(),
     getStrictAgentFiles: vi.fn(() => false),
     setStrictAgentFiles: vi.fn(),
@@ -206,6 +205,23 @@ describe("settings-descriptors", () => {
     expect(deps.scheduler.stop).toHaveBeenCalledTimes(1);
     expect(vi.mocked(deps.pi.events.emit).mock.calls.length).toBe(emitCalls);
     expect(ctx.ui.notify).toHaveBeenCalledWith("Scheduling already disabled.", "info");
+  });
+
+  it("restarts the scheduler when scheduling is turned back on in the same session", () => {
+    // Stopping was always immediate; starting lived only in session_start, so a
+    // disable → enable in one session left the spec advertising `schedule`
+    // while every call was refused until restart.
+    const desc = SETTINGS_DESCRIPTORS_BY_ID.get("schedulingEnabled")!;
+    const deps = makeMockDeps();
+    const ctx = makeMockCtx();
+    vi.mocked(deps.isSchedulingEnabled).mockReturnValue(false);
+
+    desc.apply("on", ctx, deps);
+
+    expect(deps.setSchedulingEnabled).toHaveBeenCalledWith(true);
+    expect(deps.startScheduler).toHaveBeenCalledTimes(1);
+    expect(deps.startScheduler).toHaveBeenCalledWith(ctx);
+    expect(deps.scheduler.stop).not.toHaveBeenCalled();
   });
 
   it("short-circuits when workflows are already in the requested state", () => {

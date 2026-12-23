@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { extractMeta, WorkflowMetaError } from "../src/workflow/meta.js";
+import { extractMeta, WorkflowMetaError, workflowCallName } from "../src/workflow/meta.js";
 
 /** Minimal valid header, so each test only varies what it is about. */
 const HEADER = `export const meta = { name: 'wf', description: 'does a thing' }`;
@@ -214,5 +214,20 @@ describe("extractMeta — isolation", () => {
     // If the body ran, this would throw something other than a meta error.
     const { meta } = extractMeta(`${HEADER}\nthrow new Error('body ran')`);
     expect(meta.name).toBe("wf");
+  });
+});
+
+describe("workflowCallName", () => {
+  it("names a call and stays correct past the name-cache cap", () => {
+    const source = (n: number) => `export const meta = { name: 'wf-${n}', description: 'd' }\nreturn ${n}`;
+    // Over the 200-entry cap: evicting an old source must never return a stale
+    // name for a script that is still being described.
+    for (let i = 0; i < 250; i++) {
+      expect(workflowCallName({ script: source(i) })).toBe(`wf-${i}`);
+    }
+    expect(workflowCallName({ script: source(0) })).toBe("wf-0");
+    expect(workflowCallName({ scriptPath: "/a/b/flow.js" })).toBe("flow.js");
+    expect(workflowCallName({ name: "saved" })).toBe("saved");
+    expect(workflowCallName({})).toBe("workflow");
   });
 });

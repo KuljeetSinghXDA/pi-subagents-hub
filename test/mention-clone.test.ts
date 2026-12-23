@@ -406,6 +406,18 @@ describe("when the clone cannot deliver", () => {
     expect(result).toEqual({ spawned: true, error: "turn aborted" });
   });
 
+  it("reports a handler that rejected as not spawned, so the caller falls back", async () => {
+    // `spawned` used to flip before the Agent handler ran, so a rejection came
+    // back as spawned:true and the mention started nothing, with no fallback.
+    const tool = agentTool();
+    tool.execute.mockRejectedValue(new Error("spawn refused"));
+    cloneSession(callsAgent());
+
+    const result = await runMentionClone(opts({ agentTool: tool }));
+
+    expect(result).toEqual({ spawned: false, error: "spawn refused" });
+  });
+
   it("disposes the clone even when the turn throws", async () => {
     const session = cloneSession(() => {
       throw new Error("turn aborted");

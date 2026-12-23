@@ -31,14 +31,6 @@ export class WorkflowReplayEngine {
     return this._replayedCount;
   }
 
-  get isPrefixIntact(): boolean {
-    return this.prefixIntact;
-  }
-
-  invalidate(): void {
-    this.prefixIntact = false;
-  }
-
   /**
    * Match a cached answer at this structural position and key.
    * If a schema is specified, re-validates the replayed text.

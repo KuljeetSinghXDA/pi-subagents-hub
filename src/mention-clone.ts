@@ -97,26 +97,32 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
   const { ctx, type, message, agentTool } = opts;
 
   let spawned = false;
+  /** Guards the one-spawn-per-mention rule; `spawned` only records a spawn that took. */
+  let attempted = false;
   const cloneAgentTool: ToolDefinition = {
     ...agentTool,
-    execute: (_cloneToolCallId, params, signal, onUpdate, _cloneCtx) => {
+    execute: async (_cloneToolCallId, params, signal, onUpdate, _cloneCtx) => {
       // One spawn per mention. The clone has a single tool and every reason to
       // stop after using it, but a model that decides to "also" launch a second
       // agent would do it where nobody can see and nobody asked.
-      if (spawned) {
-        return Promise.resolve({
+      if (attempted) {
+        return {
           content: [{ type: "text" as const, text: "Already started an agent for this mention. Stop here." }],
           details: undefined,
           isError: true,
-        });
+        };
       }
-      spawned = true;
+      attempted = true;
       // undefined tool-call id + the main ctx: see the header. Background is
       // forced rather than left to the clone: `run_in_background` defaults to
       // false, and a foreground agent answers through its TOOL RESULT — which
       // here is delivered into a session that is disposed moments later, so the
       // agent would run, appear in the widget and the fleet, and reach nobody.
-      return agentTool.execute(
+      //
+      // `spawned` flips only once the handler has resolved: a handler that
+      // rejects started nothing, and the caller's direct-start fallback must
+      // still run (the outer catch reports `spawned: false` for it).
+      const result = await agentTool.execute(
         undefined as never,
         { ...(params as Record<string, unknown>), run_in_background: true } as typeof params,
         signal,
@@ -125,6 +131,8 @@ export async function runMentionClone(opts: MentionCloneOptions): Promise<Mentio
         // the Agent handler reads neither, only the main session's own fields.
         ctx as ExtensionToolContext,
       );
+      spawned = true;
+      return result;
     },
   };
 

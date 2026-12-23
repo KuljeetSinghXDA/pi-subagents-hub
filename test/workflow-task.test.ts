@@ -21,6 +21,7 @@ import {
   failWorkflowTask,
   formatWorkflowNotification,
   pauseWorkflowTask,
+  resolveResumeTarget,
   resumeWorkflowTask,
   updateWorkflowProgressBatch,
   WORKFLOW_NOTIFICATION_RESULT_CAP,
@@ -212,6 +213,20 @@ describe("a result the notification cannot carry", () => {
   });
 });
 
+describe("resolveResumeTarget", () => {
+  it("refuses a paused run, whose worker is still live", () => {
+    const { task } = runningTask();
+    task.journalPath = "/tmp/wf_abc123.workflow.jsonl";
+    task.status = "paused";
+    const tasks = new Map([[task.id, task]]);
+    const target = resolveResumeTarget(task.id, tasks);
+    expect(target).toEqual({
+      ok: false,
+      message: expect.stringMatching(/paused.*(resume or stop)/i),
+    });
+  });
+});
+
 describe("updateWorkflowProgressBatch", () => {
   const agent = (index: number, state: "start" | "done", tokens: number): WorkflowEntry => ({
     type: "workflow_agent",
@@ -270,6 +285,19 @@ describe("updateWorkflowProgressBatch", () => {
     expect(task.workflowProgress.map(e => (e.type === "workflow_agent" ? e.index : -1))).toEqual([1, 0]);
     expect(task.agentSlots.get(1)).toBe(0);
     expect(task.totalTokens).toBe(57);
+    expect(task.doneCount).toBe(1);
+    expect(task.failedCount).toBe(0);
+  });
+
+  it("caches the failed count beside doneCount", () => {
+    const task = createWorkflowTask({ id: "wf-3", script: "" });
+    updateWorkflowProgressBatch(task, [
+      agent(0, "done", 1),
+      { type: "workflow_agent", index: 1, label: "a1", state: "error" },
+      { type: "workflow_agent", index: 2, label: "a2", state: "error" },
+    ]);
+
+    expect(task.failedCount).toBe(2);
     expect(task.doneCount).toBe(1);
   });
 });

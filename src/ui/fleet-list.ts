@@ -13,7 +13,7 @@
  * can `consume` keys — gated on `getEditorText() === ""` so normal typing is untouched.
  */
 
-import { isKeyRelease, Key, matchesKey, type ScrollViewScrollbar, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
+import { isKeyRelease, Key, matchesKey, truncateToWidth, visibleWidth } from "@earendil-works/pi-tui";
 import { hasAgentBadge, renderAgentRecordName } from "../agent-color.js";
 import type { AgentManager } from "../agent-manager.js";
 import type { AgentRecord, UIStyle, ViewerStyle } from "../types.js";
@@ -24,16 +24,13 @@ import { openAgentHub } from "./agent-hub.js";
 import { buildAgentHierarchy } from "./agent-tree.js";
 import { type AgentActivity, buildInvocationTags, formatCost, formatFleetTokens, type Theme } from "./agent-widget.js";
 import { type ViewerBackgroundAction } from "./conversation-viewer.js";
+import { FINISHED_LINGER_MS, TICK_MS, visibleWorkflows } from "./hub/hub-types.js";
 import type { WorkflowDialogSource } from "./workflow-view.js";
 
 /** Widget key for the below-editor fleet list. */
 const FLEET_KEY = "fleet";
 /** Max agent rows shown at once; extras collapse into a "↓ N more" indicator. */
 const MAX_AGENT_ROWS = 10;
-/** Re-render cadence so elapsed/token stats tick while agents run. */
-const TICK_MS = 200;
-/** How long a finished agent lingers in the list before it drops out. */
-const FINISHED_LINGER_MS = 4000;
 
 // Fleet-row token formatter lives in agent-widget (shared with the agent hub);
 // re-exported here for the established import path.
@@ -183,8 +180,6 @@ export class FleetList {
   private hubOpen = false;
   /** 0 = `main`, 1..N = subagents. */
   private selectedIndex = 0;
-  /** Set while a conversation overlay is open; calling it closes the overlay. */
-  private viewerClose: (() => void) | undefined;
   private viewingAgentId: string | undefined;
   /** Injected by the extension; absent until workflows are wired (or at all). */
   private workflowSource: (() => readonly FleetWorkflow[]) | undefined;
@@ -197,11 +192,8 @@ export class FleetList {
   /** Injected pause/resume for the `p` key — see `setLifecycleActions`. */
   private lifecycleActions: { pause: (id: string) => string | undefined; resume: (id: string) => boolean } | undefined;
   /**
-   * Set while the hub is up on a run's page.
-   *
-   * It does the two jobs `viewerClose` does for an agent's overlay — keep the
-   * list out of the hub's keys, and remember which row to come back to —
-   * minus the close handle, because that overlay belongs to the extension.
+   * Set while the hub is up on a run's page: keeps the list out of the hub's
+   * keys and remembers which row to come back to.
    */
   private viewingWorkflowId: string | undefined;
 
@@ -214,7 +206,6 @@ export class FleetList {
      * `showCost` setting.
      */
     private showCost: () => boolean = () => false,
-    private scrollbarMode: () => ScrollViewScrollbar = () => "auto",
     /**
      * The viewer's `b` for this row's run, supplied by the extension: only it
      * knows which runs have a tool call waiting to be released, and it owns the
@@ -288,10 +279,9 @@ export class FleetList {
 
   dispose(): void {
     delete (globalThis as any)[SHARED_FLEET_COORDINATOR_KEY];
-    if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
+    this.stopTimer();
     this.inputUnsub?.();
     this.inputUnsub = undefined;
-    if (this.viewerClose) { this.viewerClose(); this.viewerClose = undefined; }
     this.viewingAgentId = undefined;
     // No handle to close the hub with, but the list is going
     // away — leaving the id set would keep it swallowing input forever.
@@ -302,7 +292,6 @@ export class FleetList {
     this.active = false;
     this.dismissed = false;
     this.previousRosterKeys.clear();
-    // Null last so a `viewerClose()` microtask above can't re-register the widget.
     this.ui = undefined;
   }
 
@@ -311,13 +300,18 @@ export class FleetList {
     return this.enabled && this.roster().length > 1;
   }
 
+  private stopTimer(): void {
+    if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
+  }
+
   /** Re-register/refresh the below-editor widget; clears it when nothing remains. */
   update(): void {
     if (!this.ui) return;
 
     // Detect added or removed items to auto-expand the fleet view if previously dismissed.
+    const roster = this.roster();
     const currentRosterKeys = new Set(
-      this.roster().map(rosterEntryKey).filter((k): k is string => k != null),
+      roster.map(rosterEntryKey).filter((k): k is string => k != null),
     );
     if (this.dismissed) {
       let changed = false;
@@ -339,9 +333,9 @@ export class FleetList {
 
     // A run with no agents of its own left in the list is still worth a row —
     // it is the thing the user opens to see what its children did. Read off the
-    // roster for the same reason activation does: two counts of "is there
-    // anything here" drifted apart once before.
-    const hasRows = this.hasRows();
+    // same roster snapshot activation does: two counts of "is there anything
+    // here" drifted apart once before.
+    const hasRows = this.enabled && roster.length > 1;
 
     if (!hasRows) {
       if (this.widgetRegistered) {
@@ -349,7 +343,7 @@ export class FleetList {
         this.widgetRegistered = false;
         this.tui = undefined;
       }
-      if (this.timer) { clearInterval(this.timer); this.timer = undefined; }
+      this.stopTimer();
       this.active = false;
       this.selectedIndex = 0;
       // Nothing left to keep hidden: the next batch of agents shows the bar
@@ -358,12 +352,12 @@ export class FleetList {
       return;
     }
 
-    this.clampSelection();
-    this.ensureTimer(); // keep stats ticking whenever the list is shown (e.g. after a re-enable)
+    this.clampSelection(roster.length);
 
     const dockCoordinator = (globalThis as any)[SHARED_DOCK_COORDINATOR_KEY];
     const dockExpanded = !!(dockCoordinator?.isDetail?.() || dockCoordinator?.isExpanded?.());
     if (dockExpanded) {
+      this.stopTimer();
       if (this.widgetRegistered) {
         this.ui.setWidget(FLEET_KEY, undefined);
         this.widgetRegistered = false;
@@ -376,6 +370,7 @@ export class FleetList {
       // The user closed the bar with →, or the hub overlay is up. Stay hidden
       // while the roster lasts — only ↓/← (or this roster emptying out) bring
       // a dismissal back; the hub's own close restores its case.
+      this.stopTimer();
       if (this.widgetRegistered) {
         this.ui.setWidget(FLEET_KEY, undefined);
         this.widgetRegistered = false;
@@ -383,6 +378,9 @@ export class FleetList {
       }
       return;
     }
+
+    // Keep stats ticking whenever the list is shown (e.g. after a re-enable).
+    this.ensureTimer();
 
     if (!this.widgetRegistered) {
       this.ui.setWidget(FLEET_KEY, (tui, theme) => {
@@ -492,15 +490,7 @@ export class FleetList {
 
   /** Live runs, plus recently settled ones — the same linger the agents get. */
   private workflows(): FleetWorkflow[] {
-    if (!this.workflowSource) return [];
-    const now = Date.now();
-    return [...this.workflowSource()]
-      .filter(run =>
-        run.status === "running"
-        || run.status === "paused"
-        || (run.completedAt != null && now - run.completedAt < FINISHED_LINGER_MS)
-      )
-      .sort((a, b) => a.startedAt - b.startedAt);
+    return visibleWorkflows(this.workflowSource?.());
   }
 
   /**
@@ -538,8 +528,8 @@ export class FleetList {
     this.update();
   }
 
-  private clampSelection(): void {
-    const max = this.roster().length - 1;
+  private clampSelection(rosterLength: number = this.roster().length): void {
+    const max = rosterLength - 1;
     if (this.selectedIndex > max) this.selectedIndex = Math.max(0, max);
     if (this.selectedIndex < 0) this.selectedIndex = 0;
   }
@@ -568,7 +558,7 @@ export class FleetList {
     // `editorHasFocus()` reads true ("unknowable = editor") and this listener
     // would otherwise eat the hub's ↓/← as bar activators — wiping a →
     // dismissal with each press — and swallow one Esc per activation.
-    if (this.viewerClose || this.viewingWorkflowId || this.hubOpen) return undefined;
+    if (this.viewingWorkflowId || this.hubOpen) return undefined;
     // Input listeners fire BEFORE the focused component, and dialogs
     // (ctx.ui.select/confirm/input, pi's own menus) swap the prompt editor out
     // while getEditorText() still reads the detached — empty — editor. So when
@@ -715,7 +705,6 @@ export class FleetList {
         notify: (message, type) => ui.notify(message, type),
         pauseAgent: id => this.lifecycleActions?.pause(id),
         resumeAgent: id => this.lifecycleActions?.resume(id) ?? false,
-        scrollbarMode: this.scrollbarMode,
         backgroundAction: this.backgroundAction,
         uiStyle: this.uiStyle,
         viewerStyle: this.viewerStyle,
@@ -750,9 +739,9 @@ export class FleetList {
       return;
     }
     if (entry.kind === "workflow") {
-      // The extension owns this overlay and closes it, so there is no
-      // `viewerClose` to hold — but the list still has to know one is up, and
-      // still has to put the cursor back on the run when it comes down.
+      // The extension owns this overlay and closes it; the list still has to
+      // know one is up, and still has to put the cursor back on the run when
+      // it comes down.
       this.viewingWorkflowId = entry.workflow.id;
       void Promise.resolve(this.openWorkflow?.(entry.workflow.id)).then(
         () => this.clearViewer(),
@@ -762,9 +751,9 @@ export class FleetList {
     }
     // Agents open in the hub window with their conversation in the pane —
     // Esc there closes the overlay. The hub's transcript viewer carries
-    // this row's `b` handoff and scrollbar mode. A failed overlay open still
-    // restores the bar in `openHub`'s finally; report the error here so the
-    // rejected promise has a handler and the user sees why nothing opened.
+    // this row's `b` handoff. A failed overlay open still restores the bar in
+    // `openHub`'s finally; report the error here so the rejected promise has a
+    // handler and the user sees why nothing opened.
     void this.openHub({ agentId: entry.record.id }).catch((err: unknown) => {
       this.ui?.notify(
         `Could not open agent hub: ${err instanceof Error ? err.message : String(err)}`,
@@ -788,7 +777,6 @@ export class FleetList {
       );
       if (idx >= 0) this.selectedIndex = idx;
     }
-    this.viewerClose = undefined;
     this.viewingAgentId = undefined;
     this.viewingWorkflowId = undefined;
     this.update();
@@ -799,6 +787,7 @@ export class FleetList {
   private renderBar(width: number, theme: Theme): string[] {
     const rows = this.roster().slice(1) as (WorkflowEntry | AgentEntry)[];
     if (rows.length === 0) return [];
+    this.ensureTimer();
     // Clamp locally so a render between a roster shrink and the next update()
     // (e.g. on terminal resize) never loses the selection marker.
     const sel = Math.min(this.selectedIndex, rows.length);

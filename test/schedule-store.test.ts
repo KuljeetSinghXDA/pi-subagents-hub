@@ -6,7 +6,7 @@
  */
 
 import { spawn } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, statSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, statSync, unlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -86,13 +86,14 @@ describe("ScheduleStore", () => {
     expect(store.remove(job.id)).toBe(false);
   });
 
-  it("hasName excludes a given id (for rename safety)", () => {
+  it("hasName reports whether any stored job uses the name", () => {
     const store = new ScheduleStore(join(tmp, "s.json"));
     const job = makeJob({ name: "alpha" });
     store.add(job);
     expect(store.hasName("alpha")).toBe(true);
-    expect(store.hasName("alpha", job.id)).toBe(false);  // excluded — own record
     expect(store.hasName("beta")).toBe(false);
+    store.remove(job.id);
+    expect(store.hasName("alpha")).toBe(false);
   });
 
   it("uses atomic temp+rename — write produces final file, no .tmp leftover", () => {
@@ -129,6 +130,9 @@ describe("ScheduleStore", () => {
     expect(() => store.add(makeJob())).not.toThrow();
     expect(store.list()).toHaveLength(1);
     expect(existsSync(lockFile)).toBe(false);
+    // The atomic reclaim moves the stale lock to a unique claim before
+    // unlinking; no stale claim file may be left behind.
+    expect(readdirSync(tmp)).toEqual(["s.json"]);
   });
 
   it("releases the lock after a successful mutation so subsequent ones don't deadlock", () => {
@@ -159,7 +163,7 @@ describe("ScheduleStore", () => {
   it("fails fast on a lock held by a live foreign process", () => {
     const file = join(tmp, "s.json");
     const lockFile = file + ".lock";
-    // A live child stands in for a foreign holder (PID 1 is EPERM-invisible).
+    // A live child stands in for a foreign holder.
     const holder = spawn("sleep", ["30"]);
     writeFileSync(lockFile, String(holder.pid));
     try {
@@ -168,6 +172,20 @@ describe("ScheduleStore", () => {
     } finally {
       holder.kill();
     }
+  });
+
+  it("treats a lock held by a live but unsignalable process (EPERM) as live", () => {
+    // EPERM means the process exists but this one may not signal it; only ESRCH
+    // proves the holder is gone. Stealing an EPERM lock would let two processes
+    // mutate the store at once.
+    const file = join(tmp, "s.json");
+    writeFileSync(file + ".lock", "424242");
+    const eperm = Object.assign(new Error("EPERM"), { code: "EPERM" });
+    const store = new ScheduleStore(file, () => {
+      throw eperm;
+    });
+    expect(() => store.add(makeJob())).toThrow(/locked by live process 424242/);
+    expect(statSync(file + ".lock").isFile()).toBe(true);
   });
 
   it("fails fast on a lock whose content has no valid PID", () => {
@@ -227,7 +245,7 @@ describe("ScheduleStore", () => {
     first.add(removed);
     const stale = new ScheduleStore(file);
     first.remove(removed.id);
-    first.deleteFileIfEmpty();
+    unlinkSync(file);
     expect(existsSync(file)).toBe(false);
 
     const added = makeJob({ id: "added" });
@@ -235,19 +253,6 @@ describe("ScheduleStore", () => {
 
     expect(new ScheduleStore(file).list()).toEqual([added]);
     expect(stale.list()).toEqual([added]);
-  });
-
-  it("does not delete another instance's newly persisted jobs with an empty cache", () => {
-    const file = join(tmp, "s.json");
-    const stale = new ScheduleStore(file);
-    const writer = new ScheduleStore(file);
-    const job = makeJob();
-    writer.add(job);
-
-    stale.deleteFileIfEmpty();
-
-    expect(existsSync(file)).toBe(true);
-    expect(new ScheduleStore(file).list()).toEqual([job]);
   });
 
   it("updates a job another instance added after this instance loaded", () => {
@@ -270,18 +275,5 @@ describe("ScheduleStore", () => {
 
     expect(stale.remove(job.id)).toBe(true);
     expect(new ScheduleStore(file).list()).toEqual([]);
-  });
-
-  it("deleteFileIfEmpty unlinks file only when no jobs remain", () => {
-    const file = join(tmp, "s.json");
-    const store = new ScheduleStore(file);
-    const job = makeJob();
-    store.add(job);
-    store.deleteFileIfEmpty();  // not empty — should be a no-op
-    expect(existsSync(file)).toBe(true);
-
-    store.remove(job.id);
-    store.deleteFileIfEmpty();
-    expect(existsSync(file)).toBe(false);
   });
 });

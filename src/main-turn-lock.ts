@@ -1,13 +1,7 @@
 import { randomUUID } from "node:crypto";
 import { closeSync, existsSync, mkdirSync, openSync, readFileSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname } from "node:path";
-import { processIsAlive } from "./process.js";
-
-function errorCode(error: unknown): string | undefined {
-  return error instanceof Error && "code" in error && typeof error.code === "string"
-    ? error.code
-    : undefined;
-}
+import { errorCode, processIsAlive } from "./process.js";
 
 function errorMessage(error: unknown): string {
   return error instanceof Error ? error.message : String(error);

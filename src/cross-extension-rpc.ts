@@ -184,7 +184,7 @@ function handleRpc<P extends { requestId: string }>(
     const params = raw as P;
     try {
       const data = await fn(params);
-      const reply: { success: true; data?: unknown } = { success: true };
+      const reply: RpcReply<unknown> = { success: true };
       if (data !== undefined) reply.data = data;
       events.emit(`${channel}:reply:${params.requestId}`, reply);
     } catch (err: any) {

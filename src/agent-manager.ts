@@ -15,12 +15,15 @@ import { getAgentConfig } from "./agent-types.js";
 import { AgentRegistry } from "./manager/agent-registry.js";
 import { ConcurrencyPool } from "./manager/concurrency-pool.js";
 import {
+  armStartGate,
   assertValidSpawnCwd,
   cleanupRecordOutput,
   countToolUse,
   createPauseGate,
   DEFAULT_MAX_CONCURRENT,
   DEFAULT_MAX_CONCURRENT_NESTED,
+  DISPOSE_AWAIT_TIMEOUT_MS,
+  dropOpenQuestions,
   externallyHalted,
   GatedRecord,
   gateOf,
@@ -40,7 +43,6 @@ import {
   shutdownChildSession,
 } from "./manager/manager-types.js";
 import {
-  type ResumeDeps,
   resumeRecord,
   settleOutcome,
 } from "./manager/resume-handler.js";
@@ -56,6 +58,25 @@ export * from "./manager/concurrency-pool.js";
 export * from "./manager/manager-types.js";
 export * from "./manager/resume-handler.js";
 export * from "./manager/worktree-coordinator.js";
+
+/** Wait for all promises to settle, giving up after `timeoutMs`; never rejects on them. */
+/** Whether disposing must wait for this record: it has a worktree, or asked for one it may still be setting up. */
+function hasWorktreeCleanup(record: AgentRecord): boolean {
+  return record.worktree !== undefined || record.invocation?.isolation === "worktree";
+}
+
+async function settleWithin(promises: Promise<unknown>[], timeoutMs: number): Promise<void> {
+  if (promises.length === 0) return;
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  try {
+    await Promise.race([
+      Promise.allSettled(promises),
+      new Promise<void>(resolve => { timer = setTimeout(resolve, timeoutMs); }),
+    ]);
+  } finally {
+    if (timer !== undefined) clearTimeout(timer);
+  }
+}
 
 export class AgentManager {
   private readonly registry = new AgentRegistry();
@@ -92,31 +113,14 @@ export class AgentManager {
    */
   private unsettled = new Set<Promise<unknown>>();
   private maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
+  /** parentId -> direct child ids, kept in step with the registry. */
+  private readonly children = new Map<string, Set<string>>();
   /**
    * The main session's context files, handed to every agent this manager starts
    * — top-level, nested, workflow and RPC alike. Set at session start from pi's
    * discovery, then at each prompt to the files the session actually loaded.
    */
   private mainContextFiles?: ContextFile[];
-
-  get runningBackground(): number {
-    return this.pool.runningBackground;
-  }
-  set runningBackground(val: number) {
-    this.pool.runningBackground = val;
-  }
-  get runningForeground(): number {
-    return this.pool.runningForeground;
-  }
-  set runningForeground(val: number) {
-    this.pool.runningForeground = val;
-  }
-  get queue() {
-    return this.pool.queue;
-  }
-  get pausedQueued() {
-    return this.pool.pausedQueued;
-  }
 
   constructor(
     onComplete?: OnAgentComplete,
@@ -180,10 +184,31 @@ export class AgentManager {
    */
   private runningNestedCount(): number {
     let n = 0;
-    for (const record of this.registry.agents.values()) {
-      if (record.status === "running" && record.parentAgentId !== undefined && record.workflowId === undefined) n++;
+    for (const ids of this.children.values()) {
+      for (const id of ids) {
+        const record = this.registry.agents.get(id);
+        if (record?.status === "running" && record.workflowId === undefined) n++;
+      }
     }
     return n;
+  }
+
+  private indexChild(record: AgentRecord): void {
+    if (record.parentAgentId === undefined) return;
+    let children = this.children.get(record.parentAgentId);
+    if (!children) {
+      children = new Set();
+      this.children.set(record.parentAgentId, children);
+    }
+    children.add(record.id);
+  }
+
+  private unindexChild(record: AgentRecord): void {
+    if (record.parentAgentId === undefined) return;
+    const children = this.children.get(record.parentAgentId);
+    if (!children) return;
+    children.delete(record.id);
+    if (children.size === 0) this.children.delete(record.parentAgentId);
   }
 
   private drainQueue(): void {
@@ -290,6 +315,7 @@ export class AgentManager {
       spawnPrompt: prompt,
     };
     this.registry.agents.set(id, record);
+    this.indexChild(record);
     if (record.alias === undefined && isTopLevelAgent(options)) {
       if (options.name !== undefined && options.name.trim() !== "") {
         record.alias = assignHandle(handleBase(options.name), this.registry.takenHandles());
@@ -301,25 +327,25 @@ export class AgentManager {
     if (pool !== undefined && !options.bypassQueue && !this.pool.poolHasRoom(pool)) {
       record.status = "queued";
       if (!this.pool.armQueuedAbort(record, options.signal, () => this.abort(id))) return id;
-      let release!: () => void;
-      record.startGate = new Promise<void>(resolve => { release = resolve; });
+      const releaseStartGate = armStartGate(record);
       this.pool.queue.push({
         id,
         pool,
         start: () => this.launch(id, record, args, pool),
-        release: () => release(),
+        release: releaseStartGate,
       });
       this.onCheckpoint?.(record);
       options.onQueued?.(id, this.pool.queue.filter(e => e.pool === pool).length - 1);
       return id;
     }
 
-    this.launch(id, record, args, undefined);
+    const releaseStartGate = armStartGate(record);
+    void this.launch(id, record, args, undefined).finally(releaseStartGate);
     return id;
   }
 
   private launch(id: string, record: AgentRecord, args: SpawnArgs, queuedPool: Pool | undefined): Promise<void> {
-    const startup = this.startAgent(id, record, args).then(
+    const startup = this.startAgent(id, record, args, queuedPool).then(
       () => { this.startups.delete(id); },
       (err) => {
         this.startups.delete(id);
@@ -337,6 +363,7 @@ export class AgentManager {
             this.onComplete?.(record);
           } else {
             this.registry.agents.delete(id);
+            this.unindexChild(record);
           }
         } catch (callbackError) {
           console.error("[pi-subagents-hub] startup completion callback failed:", callbackError);
@@ -358,15 +385,16 @@ export class AgentManager {
     id: string,
     record: AgentRecord,
     { pi, ctx, type, prompt, options }: SpawnArgs,
+    queuedPool: Pool | undefined,
   ) {
-    assertValidSpawnCwd(options.cwd);
+    // spawn() validated the cwd; only a queued entry had time to go stale.
+    if (queuedPool !== undefined) assertValidSpawnCwd(options.cwd);
     const customCwd = options.cwd ?? undefined;
     const baseCwd = customCwd ?? ctx.cwd;
 
     record.chargedPool = this.pool.poolFor(record);
     record.status = "running";
     record.startedAt = Date.now();
-    record.startGate = undefined;
     this.pool.acquireSlot(record);
 
     // mentions pass none, and RPC forwards only its caller's value. Workflow
@@ -537,9 +565,7 @@ export class AgentManager {
         // Failed before the session reached the record (a throwing bind, for one),
         // so no removal will ever close what was announced.
         if (!record.session) this.childDisposed(record);
-        for (const q of record.questions ?? []) {
-          if (q.state === "open" || q.state === "delivered") q.state = "dropped";
-        }
+        dropOpenQuestions(record);
         detach();
 
         await this.finalizeWorktree(pi, baseCwd, record, {
@@ -603,13 +629,21 @@ export class AgentManager {
       if (seen.has(next)) continue;
       seen.add(next);
       const record = this.registry.agents.get(next);
-      if (!record) continue;
-      out.push(record);
-      for (const child of this.registry.agents.values()) {
-        if (child.parentAgentId === next) queue.push(child.id);
-      }
+      if (record) out.push(record);
+      for (const childId of this.children.get(next) ?? []) queue.push(childId);
     }
     return out;
+  }
+
+  /** Every in-flight promise under these records: runs, and startups still creating their run. */
+  private pendingRuns(records: AgentRecord[]): Promise<unknown>[] {
+    const pending: Promise<unknown>[] = [];
+    for (const record of records) {
+      if (record.promise !== undefined && this.unsettled.has(record.promise)) pending.push(record.promise);
+      const startup = this.startups.get(record.id);
+      if (startup) pending.push(startup);
+    }
+    return pending;
   }
 
   /**
@@ -617,7 +651,7 @@ export class AgentManager {
    * agent whose tool call ignored the abort reads true until that call ends.
    */
   isSettling(id: string): boolean {
-    return this.subtree(id).some(record => record.promise !== undefined && this.unsettled.has(record.promise));
+    return this.pendingRuns(this.subtree(id)).length > 0;
   }
 
   /**
@@ -627,9 +661,7 @@ export class AgentManager {
   async waitForSettled(id: string, timeoutMs: number): Promise<boolean> {
     const deadline = Date.now() + timeoutMs;
     for (;;) {
-      const pending = this.subtree(id)
-        .map(record => record.promise)
-        .filter((promise): promise is Promise<string> => promise !== undefined && this.unsettled.has(promise));
+      const pending = this.pendingRuns(this.subtree(id));
       if (pending.length === 0) return true;
       const remaining = deadline - Date.now();
       if (remaining <= 0) return false;
@@ -666,9 +698,7 @@ export class AgentManager {
   }
 
   private abortOwnedChildren(parentId: string): void {
-    for (const [id, record] of this.registry.agents) {
-      if (record.parentAgentId === parentId) this.abort(id);
-    }
+    for (const childId of [...(this.children.get(parentId) ?? [])]) this.abort(childId);
   }
 
   /**
@@ -677,10 +707,11 @@ export class AgentManager {
    */
   async waitForBackgroundChild(parentId: string, signal?: AbortSignal): Promise<boolean> {
     const owner = this.registry.agents.get(parentId);
-    const active = [...this.registry.agents.values()].filter(
-      r => r.parentAgentId === parentId && r.isBackground === true && !r.resultConsumed &&
-        (r.status === "running" || r.status === "queued"),
-    );
+    const active = [...(this.children.get(parentId) ?? [])]
+      .map(id => this.registry.agents.get(id))
+      .filter((r): r is AgentRecord =>
+        r !== undefined && r.isBackground === true && !r.resultConsumed &&
+        (r.status === "running" || r.status === "queued"));
     if (active.length > 0) {
       await Promise.race(active.map(r => waitForRecord(r, signal)));
     }
@@ -736,31 +767,27 @@ export class AgentManager {
     return true;
   }
 
-  private resumeDeps(): ResumeDeps {
-    return {
-      registry: this.registry,
-      pool: this.pool,
-      unpause: (id: string, prompt?: string) => this.unpause(id, prompt),
-      trackRun: (promise: Promise<unknown>) => this.trackRun(promise),
-      abort: (id: string) => this.abort(id),
-      drainQueue: () => this.drainQueue(),
-      abortOwnedChildren: (id: string) => this.abortOwnedChildren(id),
-      waitForBackgroundChild: (parentId: string, sig?: AbortSignal) => this.waitForBackgroundChild(parentId, sig),
-      onComplete: this.onComplete,
-      onStart: this.onStart,
-      onUsage: this.onUsage,
-      onCompact: this.onCompact,
-      onCheckpoint: this.onCheckpoint,
-    };
-  }
-
   async resume(
     id: string,
     prompt?: string,
     signal?: AbortSignal,
     options?: ResumeOptions,
   ): Promise<AgentRecord | undefined> {
-    return resumeRecord(this.resumeDeps(), id, prompt, signal, options);
+    return resumeRecord({
+      registry: this.registry,
+      pool: this.pool,
+      unpause: (targetId: string, resumePrompt?: string) => this.unpause(targetId, resumePrompt),
+      trackRun: (promise: Promise<unknown>) => this.trackRun(promise),
+      abort: (targetId: string) => this.abort(targetId),
+      drainQueue: () => this.drainQueue(),
+      abortOwnedChildren: (targetId: string) => this.abortOwnedChildren(targetId),
+      waitForBackgroundChild: (parentId: string, sig?: AbortSignal) => this.waitForBackgroundChild(parentId, sig),
+      onComplete: this.onComplete,
+      onStart: this.onStart,
+      onUsage: this.onUsage,
+      onCompact: this.onCompact,
+      onCheckpoint: this.onCheckpoint,
+    }, id, prompt, signal, options);
   }
 
   async steer(id: string, message: string): Promise<boolean> {
@@ -869,8 +896,10 @@ export class AgentManager {
       const i = this.pool.queue.findIndex(e => e.id === id);
       if (i !== -1) {
         const [entry] = this.pool.queue.splice(i, 1);
-        if (gateOf(record)?.closed) entry.release();
-        else this.pool.pausedQueued.set(id, entry);
+        // Wake anyone waiting on the entry's start promise: the record is
+        // parked now, not going to start until unpaused (if at all).
+        entry.release();
+        if (!gateOf(record)?.closed) this.pool.pausedQueued.set(id, entry);
       }
       record.status = "paused";
       record.completedAt = Date.now();
@@ -900,6 +929,7 @@ export class AgentManager {
     this.pool.pausedQueued.delete(id);
     record.status = "queued";
     record.completedAt = undefined;
+    entry.release = armStartGate(record);
     this.pool.queue.push(entry);
     this.drainQueue();
     return true;
@@ -913,6 +943,7 @@ export class AgentManager {
     const session = record.session;
     record.session = undefined;
     this.registry.agents.delete(id);
+    this.unindexChild(record);
     this.pool.pausedQueued.delete(id);
     this.startups.delete(id);
     const shutdown = shutdownChildSession(session).then(() => this.childDisposed(record));
@@ -1025,25 +1056,40 @@ export class AgentManager {
     this.dequeue(() => true);
     const records = [...this.registry.agents.values()];
     for (const record of records) cleanupRecordOutput(record);
+    // Only a worktree run has work that must land before the process exits: the
+    // `.then` on its promise commits the run's changes and removes the worktree,
+    // and a copy still being set up leaves a directory behind if it is cut off.
+    // Every other run was aborted by the shutdown handler and settles on its
+    // own; the settle record it would write is covered by the checkpoint entry
+    // the next session reports, so waiting for it would only hold the exit for
+    // a run whose tool call ignores the abort.
+    const runWaiters = records.filter(hasWorktreeCleanup).map(record => {
+      const startup = this.startups.get(record.id);
+      return (async () => {
+        if (startup) await startup.catch(() => {});
+        if (record.promise) await record.promise.catch(() => {});
+      })();
+    });
+    const prunePromises = pi ? this.worktrees.pruneAll(pi) : [];
     this.registry.agents.clear();
+    this.children.clear();
     this.startups.clear();
     this.pool.pausedQueued.clear();
-    if (pi) {
-      this.worktrees.pruneAll(pi);
-    }
     // Awaited, unlike the eviction path: pi awaits this extension's
     // `session_shutdown` handler and the process exits right after it returns, so
     // anything left unawaited here never runs at all. Bounded — each call carries
-    // its own ceiling, concurrently. Each `disposed` follows its child's own
-    // `session_shutdown`, and all of them precede `subagents:disposed`, which
-    // index.ts emits once this resolves.
-    await Promise.all([
+    // its own ceiling, concurrently, and the runs/prune get one shared bound.
+    // Each `disposed` follows its child's own `session_shutdown`, and all of them
+    // precede `subagents:disposed`, which index.ts emits once this resolves.
+    await settleWithin([
       ...records.map(async record => {
         await shutdownChildSession(record.session);
         this.childDisposed(record);
       }),
       // Evicted just before quit, still shutting down.
       ...[...this.disposing.values()].map(pending => pending.shutdown),
-    ]);
+      ...runWaiters,
+      ...prunePromises,
+    ], DISPOSE_AWAIT_TIMEOUT_MS);
   }
 }

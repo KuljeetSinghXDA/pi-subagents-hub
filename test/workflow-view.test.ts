@@ -16,7 +16,6 @@ import {
   dialogRowGlyph,
   phaseListRows,
   subStatusAnnotations,
-  UNICODE_DIALOG_GLYPHS,
 } from "../src/ui/workflow-view.js";
 import type { PhaseGroup, WorkflowAgentEntry } from "../src/workflow/progress.js";
 
@@ -71,7 +70,7 @@ describe("phaseListRows — the run's plan", () => {
   ];
 
   it("ticks a finished phase and numbers an unfinished one", () => {
-    const rows = phaseListRows({ groups, selectedPhase: 1, capacity: 3, width: 40, glyphs: UNICODE_DIALOG_GLYPHS }).map(text);
+    const rows = phaseListRows({ groups, selectedPhase: 1, capacity: 3, width: 40 }).map(text);
     expect(rows[0]).toContain("✓ discover");
     expect(rows[1]).toContain("❯ 2 migrate");
     expect(rows[2]).toContain("3 verify");
@@ -80,13 +79,13 @@ describe("phaseListRows — the run's plan", () => {
   });
 
   it("draws the cursor row even when it is not the state mark", () => {
-    const rows = phaseListRows({ groups, selectedPhase: 1, cursor: 2, capacity: 3, width: 40, glyphs: UNICODE_DIALOG_GLYPHS }).map(text);
+    const rows = phaseListRows({ groups, selectedPhase: 1, cursor: 2, capacity: 3, width: 40 }).map(text);
     expect(rows[1]).toContain("❯ 2 migrate");
     expect(rows[2]).toContain("❯ 3 verify");
   });
 
   it("windows on the cursor and keeps the rows clamped to the width", () => {
-    const rows = phaseListRows({ groups, selectedPhase: 1, cursor: 2, capacity: 1, width: 40, glyphs: UNICODE_DIALOG_GLYPHS });
+    const rows = phaseListRows({ groups, selectedPhase: 1, cursor: 2, capacity: 1, width: 40 });
     expect(rows).toHaveLength(1);
     expect(text(rows[0])).toContain("verify");
     expect(text(rows[0]).length).toBeLessThanOrEqual(40);
@@ -100,9 +99,7 @@ describe("agentRow — one run agent, compact or detailed", () => {
       selected: true,
       compact: true,
       width: 18,
-      glyphs: UNICODE_DIALOG_GLYPHS,
       runStatus: "running",
-      spinnerFrame: 0,
       now: 0,
     })[0]);
     expect(row).toContain("m-1");
@@ -116,9 +113,7 @@ describe("agentRow — one run agent, compact or detailed", () => {
       selected: false,
       compact: false,
       width: 60,
-      glyphs: UNICODE_DIALOG_GLYPHS,
       runStatus: "running",
-      spinnerFrame: 0,
       now: 0,
     })[0]);
     expect(row).toContain("user retry");
@@ -133,9 +128,7 @@ describe("agentRow — one run agent, compact or detailed", () => {
       selected: false,
       compact: false,
       width: 60,
-      glyphs: UNICODE_DIALOG_GLYPHS,
       runStatus: "paused",
-      spinnerFrame: 0,
       now: 0,
     })[0]);
     expect(row).toContain("‖");
@@ -157,20 +150,20 @@ describe("subStatusAnnotations", () => {
 
 describe("dialogRowGlyph (the row glyph mapping the run pages inherit)", () => {
   it("maps every one of the eight display states to its glyph and colour", () => {
-    expect(dialogRowGlyph("done", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "✓", color: "success" });
-    expect(dialogRowGlyph("failed", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "✗", color: "error" });
+    expect(dialogRowGlyph("done")).toEqual({ text: "✓", color: "success" });
+    expect(dialogRowGlyph("failed")).toEqual({ text: "✗", color: "error" });
     // The three ✗ states are told apart by colour alone — dim for skipped,
     // warning for blocked (waiting on the user).
-    expect(dialogRowGlyph("skipped", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "✗", color: "dim" });
-    expect(dialogRowGlyph("blocked", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "✗", color: "warning" });
-    expect(dialogRowGlyph("queued", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "◌", color: "dim" });
-    expect(dialogRowGlyph("interrupted", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "◌", color: "dim" });
-    expect(dialogRowGlyph("paused", UNICODE_DIALOG_GLYPHS)).toEqual({ text: "‖", color: "dim" });
-    expect(dialogRowGlyph("running", UNICODE_DIALOG_GLYPHS, 3)).toEqual({ text: SPINNER[3], color: "dim" });
+    expect(dialogRowGlyph("skipped")).toEqual({ text: "✗", color: "dim" });
+    expect(dialogRowGlyph("blocked")).toEqual({ text: "✗", color: "warning" });
+    expect(dialogRowGlyph("queued")).toEqual({ text: "◌", color: "dim" });
+    expect(dialogRowGlyph("interrupted")).toEqual({ text: "◌", color: "dim" });
+    expect(dialogRowGlyph("paused")).toEqual({ text: "‖", color: "dim" });
+    expect(dialogRowGlyph("running")).toEqual({ text: SPINNER[0], color: "dim" });
     // Every glyph is one column wide — the rows' right-aligned counters and
     // the panes' column math depend on it.
     for (const state of ["done", "failed", "skipped", "blocked", "queued", "interrupted", "paused"] as const) {
-      expect(visibleWidth(dialogRowGlyph(state, UNICODE_DIALOG_GLYPHS).text)).toBe(1);
+      expect(visibleWidth(dialogRowGlyph(state).text)).toBe(1);
     }
   });
 
@@ -178,11 +171,11 @@ describe("dialogRowGlyph (the row glyph mapping the run pages inherit)", () => {
     // `state: "error"` inline splits three ways — failed, skipped (dim ✗),
     // blocked (warning ✗) — and only the derived key draws ◌ for queued.
     const rows = [
-      agentRow({ entry: entry({ label: "done", state: "done" }), selected: false, compact: true, width: 30, glyphs: UNICODE_DIALOG_GLYPHS, runStatus: "running", spinnerFrame: 0, now: 0 }),
-      agentRow({ entry: entry({ label: "skipped", state: "error", skipped: true }), selected: false, compact: true, width: 30, glyphs: UNICODE_DIALOG_GLYPHS, runStatus: "running", spinnerFrame: 0, now: 0 }),
-      agentRow({ entry: entry({ label: "blocked", state: "error", blocked: true }), selected: false, compact: true, width: 30, glyphs: UNICODE_DIALOG_GLYPHS, runStatus: "running", spinnerFrame: 0, now: 0 }),
-      agentRow({ entry: entry({ label: "queued", state: "start", queuedAt: 1 }), selected: false, compact: true, width: 30, glyphs: UNICODE_DIALOG_GLYPHS, runStatus: "running", spinnerFrame: 0, now: 0 }),
-      agentRow({ entry: entry({ label: "parked" }), selected: false, compact: true, width: 30, glyphs: UNICODE_DIALOG_GLYPHS, runStatus: "paused", spinnerFrame: 0, now: 0 }),
+      agentRow({ entry: entry({ label: "done", state: "done" }), selected: false, compact: true, width: 30, runStatus: "running", now: 0 }),
+      agentRow({ entry: entry({ label: "skipped", state: "error", skipped: true }), selected: false, compact: true, width: 30, runStatus: "running", now: 0 }),
+      agentRow({ entry: entry({ label: "blocked", state: "error", blocked: true }), selected: false, compact: true, width: 30, runStatus: "running", now: 0 }),
+      agentRow({ entry: entry({ label: "queued", state: "start", queuedAt: 1 }), selected: false, compact: true, width: 30, runStatus: "running", now: 0 }),
+      agentRow({ entry: entry({ label: "parked" }), selected: false, compact: true, width: 30, runStatus: "paused", now: 0 }),
     ].map(r => r.flat().map(s => s.text).join(""));
     expect(rows[0]).toContain("✓ done");
     expect(rows[1]).toContain("✗ skipped");
@@ -202,9 +195,7 @@ describe("agentRow — a live row's clock", () => {
       selected: false,
       compact: false,
       width: 60,
-      glyphs: UNICODE_DIALOG_GLYPHS,
       runStatus: "running",
-      spinnerFrame: 0,
       now: 33_000,
       live: { turns: 2, tail: "editing" },
     });

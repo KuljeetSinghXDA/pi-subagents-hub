@@ -23,4 +23,19 @@ describe("generateDockerName", () => {
     const name = generateDockerName(mockTaken);
     expect(name).toMatch(/^[a-z]+-[a-z]+-2$/);
   });
+
+  it("tests the fallback base before appending a suffix", () => {
+    // The first 20 random attempts all collide; the fallback's own fresh base
+    // is free, so it must be returned without reaching for `-2`.
+    let calls = 0;
+    const mockTaken = {
+      has: () => {
+        calls++;
+        return calls <= 20;
+      },
+    } as unknown as Set<string>;
+
+    const name = generateDockerName(mockTaken);
+    expect(name).toMatch(/^[a-z]+-[a-z]+$/);
+  });
 });

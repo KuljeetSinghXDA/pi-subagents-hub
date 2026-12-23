@@ -132,11 +132,6 @@ export class GroupJoinManager {
     return groupId !== undefined && this.groups.get(groupId)?.completedRecords.has(agentId) === true;
   }
 
-  /** Check if an agent is in a group. */
-  isGrouped(agentId: string): boolean {
-    return this.agentToGroup.has(agentId);
-  }
-
   dispose(): void {
     for (const group of this.groups.values()) {
       if (group.timeoutHandle) clearTimeout(group.timeoutHandle);

@@ -26,7 +26,7 @@
  *   → resolves to { "anthropic/claude-sonnet-4-6", "anthropic/claude-opus-4-6" }
  */
 
-import { existsSync, readFileSync, statSync } from "node:fs";
+import { readFileSync, statSync } from "node:fs";
 import { join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import type { ModelEntry } from "./model-resolver.js";
@@ -45,16 +45,46 @@ function settingsPaths(cwd: string): [project: string, global: string] {
   ];
 }
 
+interface FieldEntry {
+  stamp: string;
+  value: string[] | undefined;
+}
+
+/** Parsed `enabledModels` per settings path, keyed by the file's mtimeMs+size stamp. */
+const fieldCache = new Map<string, FieldEntry>();
+
+/** One stat per file; re-read and re-parse only when the stamp changes. */
+function readFieldEntry(path: string): FieldEntry {
+  const stamp = fileStamp(path);
+  const cached = fieldCache.get(path);
+  if (cached && cached.stamp === stamp) return cached;
+  let value: string[] | undefined;
+  if (stamp !== "missing") {
+    try {
+      const raw = JSON.parse(readFileSync(path, "utf-8"));
+      if (Array.isArray(raw?.enabledModels)) value = raw.enabledModels as string[];
+    } catch {
+      /* corrupt file — silent */
+    }
+  }
+  const entry: FieldEntry = { stamp, value };
+  fieldCache.set(path, entry);
+  return entry;
+}
+
 /** Read `enabledModels` from a single settings.json file. Undefined when missing or absent. */
 function readField(path: string): string[] | undefined {
-  if (!existsSync(path)) return undefined;
+  return readFieldEntry(path).value;
+}
+
+/** mtime+size stamp of one file, or "missing" if absent. */
+function fileStamp(path: string): string {
   try {
-    const raw = JSON.parse(readFileSync(path, "utf-8"));
-    if (Array.isArray(raw?.enabledModels)) return raw.enabledModels as string[];
+    const s = statSync(path);
+    return `${s.mtimeMs}-${s.size}`;
   } catch {
-    /* corrupt file — silent */
+    return "missing";
   }
-  return undefined;
 }
 
 /**
@@ -88,26 +118,12 @@ let cachedAllowed: Set<string> | undefined;
 let cachedHash = "";
 let cachedPatternsKey = "";
 
-/** mtime+size hash of one file, or "missing" if absent. */
-function hashOf(path: string): string {
-  try {
-    const s = statSync(path);
-    return `${s.mtimeMs}-${s.size}`;
-  } catch {
-    return "missing";
-  }
-}
-
-export function resolveEnabledModels(
+function resolveCached(
   patterns: string[] | undefined,
   registry: ModelRegistryRef,
-  cwd: string = process.cwd(),
+  fileHash: string,
 ): Set<string> | undefined {
-  // Fast path: check cache (stat both project and global settings.json files)
   const patternsKey = JSON.stringify(patterns);
-  const [project, global] = settingsPaths(cwd);
-  const fileHash = `${hashOf(project)};${hashOf(global)}`;
-
   if (fileHash === cachedHash && patternsKey === cachedPatternsKey) {
     return cachedAllowed;
   }
@@ -134,6 +150,32 @@ export function resolveEnabledModels(
   cachedPatternsKey = patternsKey;
   cachedAllowed = result;
   return result;
+}
+
+export function resolveEnabledModels(
+  patterns: string[] | undefined,
+  registry: ModelRegistryRef,
+  cwd: string = process.cwd(),
+): Set<string> | undefined {
+  const [project, global] = settingsPaths(cwd);
+  const fileHash = `${readFieldEntry(project).stamp};${readFieldEntry(global).stamp}`;
+  return resolveCached(patterns, registry, fileHash);
+}
+
+/**
+ * Resolve `enabledModels` straight from pi's settings in one settings read:
+ * stat each file once, reuse the cached parsed fields, and fold their stamps
+ * into the resolution cache key.
+ */
+export function resolveEnabledModelsForCwd(
+  registry: ModelRegistryRef,
+  cwd: string = process.cwd(),
+): Set<string> | undefined {
+  const [project, global] = settingsPaths(cwd);
+  const projectEntry = readFieldEntry(project);
+  const globalEntry = readFieldEntry(global);
+  const fileHash = `${projectEntry.stamp};${globalEntry.stamp}`;
+  return resolveCached(projectEntry.value ?? globalEntry.value, registry, fileHash);
 }
 
 

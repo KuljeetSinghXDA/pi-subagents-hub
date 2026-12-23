@@ -941,6 +941,40 @@ describe("agent hub roster", () => {
     expect(frame.toLowerCase()).toContain("read");
   });
 
+  it("Enter on the activity view switches back to the transcript/detail, with the page's footer band", () => {
+    const h = harness([makeRecord({ id: "a1", alias: "alpha", description: "alpha task", session: sessionOf("hello from the agent") })]);
+    h.open();
+    const hub = h.components.at(-1)!;
+    h.press("2"); // activity view
+    expect(hub.view).toBe("activity");
+    const activityFrame = h.frame().join("\n");
+    // The selected roster row is marked in the sorted activity list too.
+    expect(activityFrame).toContain("❯");
+    // PAGE_KEYS.R's band, not the old hand-rolled activity line.
+    expect(activityFrame).toContain("Enter steer");
+    expect(activityFrame).toContain("Esc close");
+    expect(activityFrame).not.toContain("q close");
+
+    h.press("\r"); // Enter opens the selected agent's transcript
+    expect(hub.view).toBe("table");
+    expect(h.frame().join("\n")).toContain("hello from the agent");
+    hub.dispose?.();
+  });
+
+  it("Enter on the activity view opens the detail pane in stacked mode", () => {
+    const h = harness([makeRecord({ id: "a1", alias: "alpha", description: "alpha task", session: sessionOf("stacked detail") })]);
+    h.open();
+    const hub = h.components.at(-1)!;
+    h.frame(50); // stacked width
+    h.press("2");
+    expect(hub.view).toBe("activity");
+    h.press("\r");
+    expect(hub.view).toBe("table");
+    expect(hub.detailOpen).toBe(true);
+    expect(h.frame(50).join("\n")).toContain("stacked detail");
+    hub.dispose?.();
+  });
+
   it("x twice stops the selected agent", () => {
     const h = harness([makeRecord({ id: "a1" })]);
     h.open();

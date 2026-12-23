@@ -9,6 +9,7 @@ import {
   isReservedHandle,
   parseMention,
   resolveHandleToType,
+  resolveMentionTarget,
   stripAgentPrefix,
 } from "../mention.js";
 import { runMentionClone } from "../mention-clone.js";
@@ -92,8 +93,7 @@ export function registerMentionInputHook(pi: ExtensionAPI, deps: MentionHookDeps
     }
 
     const alias = stripAgentPrefix(mention.handle);
-    const resolved = manager.resolveMention(mention.handle)
-      ?? (alias ? manager.resolveMention(alias) : undefined);
+    const resolved = resolveMentionTarget(manager, mention.handle);
 
     if (resolved && !canDispatchDirectly) return { action: "continue" };
 

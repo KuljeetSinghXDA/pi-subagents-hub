@@ -7,7 +7,6 @@ import { renderAgentRecordName } from "../../agent-color.js";
 import { extractText } from "../../context.js";
 import type { AgentRecord, UIStyle } from "../../types.js";
 import {
-  buildPhaseGroups,
   currentPhaseIndex,
   displayState,
   flattenRunAgents,
@@ -24,7 +23,6 @@ import {
   agentEntryWindow,
   agentRow,
   phaseListRows,
-  UNICODE_DIALOG_GLYPHS,
   type WorkflowDialogSource,
 } from "../workflow-view.js";
 import {
@@ -37,6 +35,7 @@ import {
   type AgentHubDeps,
   assistantTurnCount,
   fullRow,
+  runGroups as groupsOf,
   HEADER_RULE,
   type HubEntry,
   type HubPage,
@@ -76,24 +75,24 @@ export function noteLine(text: string, width: number): WorkflowCardLine {
   return clampLine([{ text, color: "dim" }], width);
 }
 
+/** The phase groups of a run by id, through the shared source-taking helper. */
 export function runGroups(host: HubPaneHost, id: string): PhaseGroup[] {
-  const source = host.runSource(id);
-  return source ? buildPhaseGroups(source.progress, source.meta?.phases) : [];
-}
-
-export function runPhaseMark(groups: readonly PhaseGroup[]): number {
-  return currentPhaseIndex(groups);
+  return groupsOf(host.runSource(id));
 }
 
 export function runAgentLive(
   host: HubPaneHost,
   entry: WorkflowAgentEntry,
   runStatus: WorkflowRunStatus,
+  /** One `listAgents()` snapshot per render, so a fan-out does not copy+sort per row. */
+  records?: ReadonlyMap<string, AgentRecord>,
 ): { turns?: number; tail?: string } | undefined {
   if (entry.recordId === undefined) return undefined;
   const state = displayState(entry, runStatus);
   if (state !== "running" && state !== "paused") return undefined;
-  const record = host.deps.manager.listAgents().find(a => a.id === entry.recordId);
+  const record = records !== undefined
+    ? records.get(entry.recordId)
+    : host.deps.manager.listAgents().find(a => a.id === entry.recordId);
   const activity = host.deps.agentActivity.get(entry.recordId);
   if (record === undefined && activity === undefined) return undefined;
   return {
@@ -131,8 +130,7 @@ export function buildRunPreviewLines(
   rows: number,
   host: HubPaneHost,
 ): PaneRow[] {
-  const source = host.runSource(run.id);
-  const groups = source ? buildPhaseGroups(source.progress, source.meta?.phases) : [];
+  const groups = groupsOf(host.runSource(run.id));
   const body: PaneRow[] = [];
   if (groups.length > 0) {
     body.push(clampLine([{ text: "PHASES", color: "muted", bold: true }], width));
@@ -141,7 +139,6 @@ export function buildRunPreviewLines(
       selectedPhase: currentPhaseIndex(groups),
       capacity: Math.max(0, host.bodyRows(rows, true) - body.length),
       width,
-      glyphs: UNICODE_DIALOG_GLYPHS,
     }));
   }
   return identityPane(
@@ -158,14 +155,15 @@ export function buildRunPaneLines(
 ): PaneRow[] {
   const run = host.currentRun();
   if (!run) return [clampLine([{ text: host.theme.fg("dim", "run detail unavailable") }], width)];
-  const identity = runHeaderLines({ run, groups: runGroups(host, run.id), width, th: host.theme });
   const source = host.runSource(run.id);
+  // One collapse per render: the header, tree, list and row costs all walk the
+  // same groups and flattened entries.
+  const groups = groupsOf(source);
+  const identity = runHeaderLines({ run, groups, width, th: host.theme });
   if (!source) return identityPane(identity, [noteLine("run detail unavailable", width)]);
   const capacity = host.bodyRows(rows, false);
-  const glyphs = UNICODE_DIALOG_GLYPHS;
-  const groups = buildPhaseGroups(source.progress, source.meta?.phases);
-  const entries = flattenRunAgents(source.progress, source.meta?.phases);
-  const mark = runPhaseMark(groups);
+  const entries = flattenRunAgents(groups);
+  const mark = currentPhaseIndex(groups);
   const item = host.clampRunItemIndex(groups, entries);
   const agentSel = item >= groups.length ? item - groups.length : undefined;
   const lines: PaneRow[] = [clampLine([{ text: "PHASES", color: "muted", bold: true }], width)];
@@ -180,33 +178,39 @@ export function buildRunPaneLines(
       cursor: item < groups.length ? item : undefined,
       capacity: phaseCapacity,
       width,
-      glyphs,
     }),
   );
   lines.push([]);
   lines.push(clampLine([{ text: RUN_AGENTS_LABEL, color: "muted", bold: true }], width));
-  // Live facts drive both the row cost (a live `↳` tail doubles an entry) and
-  // the drawing, so they are read once per entry, up front.
-  const live = entries.map(entry => runAgentLive(host, entry, source.task.status));
+  // One registry snapshot per render, then window the entries before reading
+  // any live fact or transcript tail: a live `↳` line costs two rows, but only
+  // the visible slice needs its record and tail resolved.
+  const records = new Map(host.deps.manager.listAgents().map(record => [record.id, record]));
+  const hasLive = (entry: WorkflowAgentEntry): boolean => {
+    if (entry.recordId === undefined) return false;
+    const state = displayState(entry, source.task.status);
+    if (state !== "running" && state !== "paused") return false;
+    return records.has(entry.recordId) || host.deps.agentActivity.has(entry.recordId);
+  };
   const slice = agentEntryWindow({
     entries,
-    rowsOf: (_, i) => (live[i]?.tail ? 2 : 1),
+    rowsOf: entry => (hasLive(entry) ? 2 : 1),
     selection: agentSel,
     capacity: Math.max(1, capacity - lines.length),
   });
   if (entries.length === 0) lines.push(clampLine([{ text: `   ${WORKFLOW_NO_AGENTS}`, color: "dim" }], width));
+  const now = Date.now();
   for (let i = slice.start; i < slice.end; i++) {
+    const entry = entries[i];
     lines.push(
       ...agentRow({
-        entry: entries[i],
+        entry,
         selected: i === agentSel,
         compact: false,
         width,
-        glyphs,
         runStatus: source.task.status,
-        spinnerFrame: 0,
-        now: Date.now(),
-        live: live[i],
+        now,
+        live: runAgentLive(host, entry, source.task.status, records),
       }),
     );
   }
@@ -220,10 +224,10 @@ export function buildRunLeftLines(
 ): WorkflowCardLine[] {
   const source = host.runSource();
   if (!source) return [clampLine([{ text: host.theme.fg("dim", "run detail unavailable") }], width)];
-  const glyphs = UNICODE_DIALOG_GLYPHS;
-  const groups = buildPhaseGroups(source.progress, source.meta?.phases);
-  const mark = runPhaseMark(groups);
-  const entries = flattenRunAgents(source.progress, source.meta?.phases);
+  // One collapse for both the phase block and the flattened agent list.
+  const groups = groupsOf(source);
+  const mark = currentPhaseIndex(groups);
+  const entries = flattenRunAgents(groups);
   const selection = host.clampRunAgentIndex();
   const lines: WorkflowCardLine[] = [];
   const heading = (title: string) => clampLine([{ text: title, color: "muted", bold: true }], width);
@@ -231,7 +235,7 @@ export function buildRunLeftLines(
   if (phaseFirst && groups.length > 0) {
     lines.push(heading("PHASES"));
     lines.push(
-      ...phaseListRows({ groups, selectedPhase: mark, capacity: Math.max(0, rows - lines.length - 2), width, glyphs }),
+      ...phaseListRows({ groups, selectedPhase: mark, capacity: Math.max(0, rows - lines.length - 2), width }),
     );
     if (lines.length < rows) lines.push([]);
   }
@@ -242,6 +246,7 @@ export function buildRunLeftLines(
     if (phaseFirst && groups.length > 0) lines.push(heading(RUN_AGENTS_LABEL));
     const capacity = Math.max(1, phaseFirst ? rows - lines.length : rows - phaseBlock - lines.length);
     const slice = windowRange(selection, entries.length, capacity);
+    const now = Date.now();
     for (let i = slice.start; i < slice.end; i++) {
       const isSelected = i === selection;
       const rows = agentRow({
@@ -249,10 +254,8 @@ export function buildRunLeftLines(
         selected: isSelected,
         compact: host.page !== "L",
         width,
-        glyphs,
         runStatus: source.task.status,
-        spinnerFrame: 0,
-        now: Date.now(),
+        now,
       });
       if (isSelected) {
         lines.push(...rows.map(r => r.map(seg => ({ ...seg, bg: "selectedBg" as const }))));
@@ -264,7 +267,7 @@ export function buildRunLeftLines(
   if (!phaseFirst && groups.length > 0) {
     if (lines.length < rows) lines.push([]);
     lines.push(heading("PHASES"));
-    lines.push(...phaseListRows({ groups, selectedPhase: mark, capacity: Math.max(0, rows - lines.length), width, glyphs }));
+    lines.push(...phaseListRows({ groups, selectedPhase: mark, capacity: Math.max(0, rows - lines.length), width }));
   }
   return lines;
 }
@@ -364,12 +367,21 @@ export function buildActivityLines(
   items: readonly HubEntry[],
   agentActivity: Map<string, AgentActivity>,
   th: Theme,
+  /** The roster selection's id, so the marker follows the cursor across views. */
+  selectedId?: string,
 ): WindowRow[] {
   const lines: WindowRow[] = [];
   const sorted = [...items].sort((a, b) => {
-    if (a.kind !== "agent" || b.kind !== "agent") return 0;
-    return lifecycleRank(a.record.status) - lifecycleRank(b.record.status)
-      || a.record.startedAt - b.record.startedAt;
+    const byKind = (a.kind === "agent" ? 0 : 1) - (b.kind === "agent" ? 0 : 1);
+    if (byKind !== 0) return byKind;
+    if (a.kind === "agent" && b.kind === "agent") {
+      return lifecycleRank(a.record.status) - lifecycleRank(b.record.status)
+        || a.record.startedAt - b.record.startedAt;
+    }
+    if (a.kind === "workflow" && b.kind === "workflow") {
+      return a.workflow.startedAt - b.workflow.startedAt;
+    }
+    return 0;
   });
   if (sorted.length === 0) {
     lines.push(fullRow(th.fg("dim", "(nothing running)")));
@@ -378,10 +390,12 @@ export function buildActivityLines(
   for (let i = 0; i < bodyRows; i++) {
     const entry = sorted[i];
     if (!entry) { lines.push(fullRow("")); continue; }
+    const id = entry.kind === "workflow" ? entry.workflow.id : entry.record.id;
+    const marker = id === selectedId ? `${th.fg("accent", "❯")} ` : "  ";
     if (entry.kind === "workflow") {
       const wf = entry.workflow;
       lines.push(fullRow(
-        `${th.fg("muted", "workflow")} ${wf.name}  ${th.fg("dim", `${wf.doneCount}/${wf.totalCount} agents · ${wf.status}`)}`,
+        `${marker}${th.fg("muted", "workflow")} ${wf.name}  ${th.fg("dim", `${wf.doneCount}/${wf.totalCount} agents · ${wf.status}`)}`,
       ));
       continue;
     }
@@ -392,7 +406,7 @@ export function buildActivityLines(
       : record.status === "running" ? "thinking…" : record.status;
     const turns = act?.maxTurns ? ` · turn ${act.turnCount}/${act.maxTurns}` : act ? ` · turn ${act.turnCount}` : "";
     const parentPrefix = entry.depth === 1 ? th.fg("dim", "↳ ") : "";
-    const line = `${statusGlyph(record.status, th)} ${parentPrefix}${renderAgentRecordName(record, th, {})}  ${th.fg(record.status === "running" ? "text" : "dim", doing)}${th.fg("dim", turns)}`;
+    const line = `${marker}${statusGlyph(record.status, th)} ${parentPrefix}${renderAgentRecordName(record, th, {})}  ${th.fg(record.status === "running" ? "text" : "dim", doing)}${th.fg("dim", turns)}`;
     lines.push(fullRow(line));
   }
   return lines;

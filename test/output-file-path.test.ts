@@ -83,4 +83,15 @@ describe("createOutputFilePath", () => {
 
     expect(statSync(root).mode & 0o777).toBe(0o700);
   });
+
+  it.skipIf(process.platform === "win32")("ensures the shared root only once per process", () => {
+    createOutputFilePath("/home/user/project", AGENT, SESSION);
+    expect(statSync(root).mode & 0o777).toBe(0o700);
+
+    // The root path is constant per process, so a later spawn must not repeat
+    // the mkdir/chmod work on it.
+    chmodSync(root, 0o755);
+    createOutputFilePath("/home/user/other", "agent-2", SESSION);
+    expect(statSync(root).mode & 0o777).toBe(0o755);
+  });
 });

@@ -10,42 +10,87 @@
  * from disk, applies the change, atomic-writes via temp+rename, releases.
  */
 
-import { existsSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
+import { randomUUID } from "node:crypto";
+import { existsSync, linkSync, mkdirSync, readFileSync, renameSync, unlinkSync, writeFileSync } from "node:fs";
 import { dirname, join } from "node:path";
+import { errorCode, type ProcessSignalProbe, processIsAlive } from "./process.js";
 import type { ScheduledSubagent, ScheduleStoreData } from "./types.js";
 
-const LOCK_MAX_RETRIES = 100;
+/**
+ * Attempts at the create/stale-reclaim race. A live holder is reported on the
+ * first observation rather than retried; the loop only covers a stale lock
+ * being rotated by a competing contender between our read and our takeover.
+ */
+const LOCK_MAX_ATTEMPTS = 10;
 
-function isProcessRunning(pid: number): boolean {
-  try { process.kill(pid, 0); return true; } catch { return false; }
+
+/** Read the holder PID, or undefined when the lock vanished before we read it. */
+function readLockPid(lockPath: string): number | undefined {
+  let raw: string;
+  try {
+    raw = readFileSync(lockPath, "utf-8");
+  } catch (e) {
+    if (errorCode(e) === "ENOENT") return undefined;
+    // unreadable lock: never unlink what we cant prove stale
+    throw new Error(`Schedule store lock is unreadable: ${lockPath}`);
+  }
+  const pid = parseInt(raw, 10);
+  // empty/garbage content is the create-write race window, not staleness
+  if (!Number.isInteger(pid)) {
+    throw new Error(`Schedule store lock has no valid PID: ${lockPath}`);
+  }
+  return pid;
 }
 
-function acquireLock(lockPath: string): void {
-  for (let i = 0; i < LOCK_MAX_RETRIES; i++) {
+/**
+ * Remove a stale lock without unlinking a fresh lock another process created
+ * after we judged it dead. Renaming to a unique claim is atomic — only one
+ * contender can move a given lock file — and re-reading the claimed file
+ * catches the one race a rename cannot prevent: the stale lock was replaced by
+ * a live one between our read and the rename. A displaced fresh lock is put
+ * back via link (which never overwrites) before the claim is dropped.
+ */
+function reclaimStaleLock(lockPath: string, stalePid: number): void {
+  const claimPath = `${lockPath}.stale.${randomUUID()}`;
+  try {
+    renameSync(lockPath, claimPath);
+  } catch {
+    return; // another contender already moved it; the caller retries acquisition
+  }
+  let pid: number | undefined;
+  try {
+    pid = parseInt(readFileSync(claimPath, "utf-8"), 10);
+  } catch {
+    pid = undefined;
+  }
+  if (pid === stalePid) {
+    try { unlinkSync(claimPath); } catch { /* ignore */ }
+    return;
+  }
+  try {
+    linkSync(claimPath, lockPath);
+  } catch {
+    // The path was claimed again in the meantime; the caller retries.
+  }
+  try { unlinkSync(claimPath); } catch { /* ignore */ }
+}
+
+function acquireLock(lockPath: string, probe?: ProcessSignalProbe): void {
+  for (let attempt = 0; attempt < LOCK_MAX_ATTEMPTS; attempt++) {
     try {
       writeFileSync(lockPath, `${process.pid}`, { flag: "wx" });
       return;
     } catch (e: any) {
       if (e.code !== "EEXIST") throw e;
-      let pid: number;
-      try {
-        pid = parseInt(readFileSync(lockPath, "utf-8"), 10);
-      } catch {
-        // unreadable lock: never unlink what we cant prove stale
-        throw new Error(`Schedule store lock is unreadable: ${lockPath}`);
-      }
-      // empty/garbage content is the create-write race window, not staleness
-      if (!Number.isInteger(pid)) {
-        throw new Error(`Schedule store lock has no valid PID: ${lockPath}`);
-      }
-      if (pid === process.pid || !isProcessRunning(pid)) {
-        try { unlinkSync(lockPath); } catch {
-          // raced, retry writeFile
-        }
-        continue;
-      }
+    }
+    const pid = readLockPid(lockPath);
+    if (pid === undefined) continue;
+    // A same-process lock is necessarily stale: withLock() never awaits between
+    // acquire and release, so the single-threaded process cannot be mid-mutation.
+    if (pid !== process.pid && processIsAlive(pid, probe)) {
       throw new Error(`Schedule store is locked by live process ${pid}: ${lockPath}`);
     }
+    reclaimStaleLock(lockPath, pid);
   }
   throw new Error(`Failed to acquire schedule lock: ${lockPath}`);
 }
@@ -63,10 +108,13 @@ export class ScheduleStore {
   private filePath: string;
   private lockPath: string;
   private jobs = new Map<string, ScheduledSubagent>();
+  private readonly probe: ProcessSignalProbe | undefined;
 
-  constructor(filePath: string) {
+  /** `probe` is a test seam forwarded to `processIsAlive`. */
+  constructor(filePath: string, probe?: ProcessSignalProbe) {
     this.filePath = filePath;
     this.lockPath = filePath + ".lock";
+    this.probe = probe;
     this.load();
   }
 
@@ -96,7 +144,7 @@ export class ScheduleStore {
   /** Acquire lock → reload → mutate → save → release. */
   private withLock<T>(fn: () => T): T {
     this.ensureDir();
-    acquireLock(this.lockPath);
+    acquireLock(this.lockPath, this.probe);
     try {
       this.load();
       const result = fn();
@@ -113,9 +161,9 @@ export class ScheduleStore {
   }
 
   /** Read-only check — uses the cache. */
-  hasName(name: string, exceptId?: string): boolean {
+  hasName(name: string): boolean {
     for (const j of this.jobs.values()) {
-      if (j.id !== exceptId && j.name === name) return true;
+      if (j.name === name) return true;
     }
     return false;
   }
@@ -147,19 +195,5 @@ export class ScheduleStore {
     // No-op fast path — see update().
     if (!this.jobs.has(id) && !existsSync(this.filePath)) return false;
     return this.withLock(() => this.jobs.delete(id));
-  }
-
-  /** Delete the backing file (used when no jobs remain, optional cleanup). */
-  deleteFileIfEmpty(): void {
-    if (!existsSync(this.filePath)) return;
-    acquireLock(this.lockPath);
-    try {
-      this.load();
-      if (this.jobs.size === 0) {
-        try { unlinkSync(this.filePath); } catch { /* ignore */ }
-      }
-    } finally {
-      releaseLock(this.lockPath);
-    }
   }
 }

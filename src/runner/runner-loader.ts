@@ -197,7 +197,7 @@ export async function createRunnerResourceLoader(
   // MCP tools come from extensions, so with none loaded these entries cannot match.
   if (mcpToolPatterns && noExtensions) {
     options.onToolActivity?.({
-      type: "end",
+      type: "warning",
       toolName: `tools-error:${mcpToolPatterns.join(", ")} requested by agent "${type}" need extensions, but it loads none`,
     });
   }

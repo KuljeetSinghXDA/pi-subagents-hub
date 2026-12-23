@@ -141,7 +141,6 @@ export interface WorkflowStats {
   running: boolean;
   total: number;
   started: number;
-  complete: boolean;
 }
 
 /**
@@ -192,11 +191,6 @@ export function displayState(entry: WorkflowAgentEntry, runStatus: WorkflowRunSt
   // Queued means accepted but never given a slot. An entry with no queuedAt at
   // all predates the semaphore and is treated as running.
   return entry.queuedAt != null && entry.startedAt == null ? "queued" : "running";
-}
-
-/** True while an entry is still expected to change. */
-export function isLive(entry: WorkflowAgentEntry): boolean {
-  return entry.state === "start" || entry.state === "progress";
 }
 
 /** Bucket agents by phase. Returns null when no agent declared a phase. */
@@ -298,6 +292,9 @@ function mergePhases(
   return merged;
 }
 
+/** The group title a run with no phases (or un-phased agents) falls back to. */
+const SYNTHETIC_AGENTS_TITLE = "Agents";
+
 /**
  * Build the phase groups a renderer walks.
  *
@@ -308,17 +305,28 @@ export function buildPhaseGroups(
   progress: readonly WorkflowEntry[],
   declared?: readonly WorkflowPhaseMeta[],
 ): PhaseGroup[] {
-  const { agents, phaseTitles } = collapse(progress);
+  return buildPhaseGroupsFromCollapsed(collapse(progress), declared);
+}
+
+/**
+ * {@link buildPhaseGroups} over an already-collapsed log, for callers that
+ * derive several views (groups, stats, agents) from one pass.
+ */
+export function buildPhaseGroupsFromCollapsed(
+  collapsed: CollapsedProgress,
+  declared?: readonly WorkflowPhaseMeta[],
+): PhaseGroup[] {
+  const { agents, phaseTitles } = collapsed;
   const observed = groupByPhase(agents, phaseTitles) ?? [];
   const merged = mergePhases(declared, observed);
   if (merged.length === 0 && agents.length > 0) {
-    return [summarize({ title: "Agents", agents })];
+    return [summarize({ title: SYNTHETIC_AGENTS_TITLE, agents })];
   }
   // A run that declared phases but produced un-phased agents would otherwise
   // render placeholders and drop those agents from the tree entirely. Claude
   // Code has the same hole; showing the work is worth the small divergence.
   if (agents.length > 0 && !merged.some(group => group.totalCount > 0)) {
-    return [...merged, summarize({ title: "Agents", agents })];
+    return [...merged, summarize({ title: SYNTHETIC_AGENTS_TITLE, agents })];
   }
   return merged;
 }
@@ -328,13 +336,11 @@ export function buildPhaseGroups(
  *
  * The whole list a run page walks, as opposed to one group's slice: the hub's
  * run pages (W/WA/SAL/L) walk the run's agents in script order, however the
- * phases grouped them.
+ * phases grouped them. Takes groups the caller already built, so a renderer
+ * walking both a tree and a flat list collapses the log once.
  */
-export function flattenRunAgents(
-  progress: readonly WorkflowEntry[],
-  declared?: readonly WorkflowPhaseMeta[],
-): WorkflowAgentEntry[] {
-  return buildPhaseGroups(progress, declared).flatMap(group => group.agents);
+export function flattenRunAgents(groups: readonly PhaseGroup[]): WorkflowAgentEntry[] {
+  return groups.flatMap(group => group.agents);
 }
 
 /**
@@ -346,11 +352,13 @@ export function flattenRunAgents(
  */
 export function phaseLabel(groups: readonly PhaseGroup[]): string {
   const running = groups.flatMap((group, index) => (group.status === "running" ? [{ group, index }] : []));
-  return footerPhaseLabel({
-    titles: running.map(({ group }) => group.title),
-    positionStart: running.length > 0 ? running[0].index + 1 : 0,
-    totalPhases: groups.length,
-  });
+  // The synthetic "Agents" group is a bucket, not an activity — "Agentsing" is
+  // never the word the footer wants.
+  return footerPhaseLabelFrom(
+    running.map(({ group }) => (group.title === SYNTHETIC_AGENTS_TITLE ? group.title : gerund(group.title))),
+    running.length > 0 ? running[0].index + 1 : 0,
+    groups.length,
+  );
 }
 
 /**
@@ -384,7 +392,15 @@ export function currentPhaseIndex(groups: readonly PhaseGroup[]): number {
  * trickle in.
  */
 export function stats(progress: readonly WorkflowEntry[], agentCount = 0): WorkflowStats {
-  const agents = collapse(progress).agents;
+  return statsFromCollapsed(collapse(progress), agentCount);
+}
+
+/**
+ * {@link stats} over an already-collapsed log, for callers that derive several
+ * views from one pass.
+ */
+export function statsFromCollapsed(collapsed: CollapsedProgress, agentCount = 0): WorkflowStats {
+  const agents = collapsed.agents;
   let done = 0;
   let failed = 0;
   let started = 0;
@@ -404,19 +420,12 @@ export function stats(progress: readonly WorkflowEntry[], agentCount = 0): Workf
     }
   }
 
-  const total = Math.max(agentCount, agents.length);
   return {
     done,
     failedCount: failed,
     running: anyLive,
-    total,
+    total: Math.max(agentCount, agents.length),
     started,
-    // `!anyLive` is implied by the count test — `total >= agents.length`, and the
-    // collapsed list also counts live agents, so `done + failed >= total` can
-    // only hold when none are live. Kept for parity with Claude Code and as a
-    // guard should `total` ever stop deriving from the collapsed count; no test
-    // can reach it as written.
-    complete: !anyLive && agents.length > 0 && done + failed >= total,
   };
 }
 
@@ -685,6 +694,8 @@ export function gerund(word: string): string {
   const override = GERUND_OVERRIDES.get(lower);
   if (override !== undefined) return override === null ? word : word[0] + override.slice(1);
 
+  // Plurals read as the group's name, not an activity: "Agents", not "Agentsing".
+  if (lower.endsWith("s")) return word;
   if (lower.endsWith("ing")) return word;
   if (lower.endsWith("ie")) return `${word.slice(0, -2)}ying`;
   if (lower.endsWith("e") && !lower.endsWith("ee") && !lower.endsWith("ye")) return `${word.slice(0, -1)}ing`;
@@ -721,10 +732,18 @@ export function footerPhaseLabel(input: {
   positionStart: number;
   totalPhases: number;
 }): string {
-  const titles = input.titles.map(gerund);
+  return footerPhaseLabelFrom(input.titles.map(gerund), input.positionStart, input.totalPhases);
+}
+
+/** Position and truncation for already-rendered footer titles. */
+function footerPhaseLabelFrom(
+  titles: readonly string[],
+  positionStart: number,
+  totalPhases: number,
+): string {
   if (titles.length === 0) return "";
   if (titles.length === 1) {
-    return `${truncate(titles[0], FOOTER_TITLE_WIDTH)} (${input.positionStart}/${input.totalPhases})`;
+    return `${truncate(titles[0], FOOTER_TITLE_WIDTH)} (${positionStart}/${totalPhases})`;
   }
   return titles.map(t => truncate(t, FOOTER_TITLE_WIDTH)).join(" & ");
 }

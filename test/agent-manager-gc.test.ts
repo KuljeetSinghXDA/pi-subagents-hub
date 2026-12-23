@@ -38,9 +38,10 @@ describe("AgentManager — record GC", () => {
     vi.useFakeTimers();
   });
 
-  afterEach(() => {
-    manager?.dispose();
+  afterEach(async () => {
+    // Real timers first: dispose bounds its wait with a timer.
     vi.useRealTimers();
+    await manager?.dispose();
   });
 
   /** Spawn a background agent and settle it, returning its id and record. */

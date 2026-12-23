@@ -17,11 +17,10 @@
  * and split cases the card cannot see — skipped, blocked, queued and
  * interrupted all render as a plain `✗` or `⟳` inline but are distinct here,
  * and a row of a parked run reads `‖` where the card draws a live spinner.
- * `◌` (U+25CC) appears only in this file, and a running row animates a spinner
- * where the card draws a static `⟳`.
+ * `◌` (U+25CC) appears only in this file, and a running row draws the first
+ * spinner frame where the card draws a static `⟳`.
  */
 
-import { visibleWidth } from "@earendil-works/pi-tui";
 import type { WorkflowMeta } from "../workflow/meta.js";
 import {
   displayState,
@@ -39,6 +38,7 @@ import {
   clampLine,
   formatCompactTokens,
   formatModel,
+  lineWidth,
   REPLAYED_ANNOTATION,
   type WorkflowCardColor,
   type WorkflowCardLine,
@@ -59,31 +59,16 @@ export interface WorkflowDialogSource {
  * Glyphs
  * ------------------------------------------------------------------------- */
 
-export interface WorkflowDialogGlyphs {
-  tick: string;
-  cross: string;
-  /** `◌` — queued or interrupted. The card has no row that draws this. */
-  queued: string;
-  /** `‖` — a live row of a parked run, the roster's pause mark. */
-  paused: string;
-  /** `figures.pointer` — the selected row in either pane. */
-  pointer: string;
-  /** Running rows cycle these. */
-  spinner: readonly string[];
-}
-
-export const UNICODE_DIALOG_GLYPHS: WorkflowDialogGlyphs = {
-  // The tick and the cross are the hub roster's `✓`/`✗` — one lifecycle
-  // vocabulary across the pages; the pause mark is the roster's `‖` for the
-  // same reason. The spinner and `◌` stay this module's: a running row
-  // animates here and the hub has no roster row that draws `◌`.
+// The tick and the cross are the hub roster's `✓`/`✗` — one lifecycle
+// vocabulary across the pages; the pause mark is the roster's `‖` for the
+// same reason. `◌` stays this module's: the hub has no roster row that draws it.
+const DIALOG_GLYPHS = {
   tick: "✓",
   cross: "✗",
   queued: "◌",
   paused: "‖",
   pointer: "❯",
-  spinner: SPINNER,
-};
+} as const;
 
 /**
  * The recovered dialog mapping — keyed on the *display* state.
@@ -91,27 +76,23 @@ export const UNICODE_DIALOG_GLYPHS: WorkflowDialogGlyphs = {
  * Claude Code's `permission` colour has no pi equivalent; a blocked agent is
  * waiting on the user, so it maps to `warning` (selection maps to `accent`).
  */
-export function dialogRowGlyph(
-  state: WorkflowDisplayState,
-  glyphs: WorkflowDialogGlyphs,
-  spinnerFrame = 0,
-): WorkflowCardSegment {
+export function dialogRowGlyph(state: WorkflowDisplayState): WorkflowCardSegment {
   switch (state) {
     case "done":
-      return { text: glyphs.tick, color: "success" };
+      return { text: DIALOG_GLYPHS.tick, color: "success" };
     case "failed":
-      return { text: glyphs.cross, color: "error" };
+      return { text: DIALOG_GLYPHS.cross, color: "error" };
     case "skipped":
-      return { text: glyphs.cross, color: "dim" };
+      return { text: DIALOG_GLYPHS.cross, color: "dim" };
     case "blocked":
-      return { text: glyphs.cross, color: "warning" };
+      return { text: DIALOG_GLYPHS.cross, color: "warning" };
     case "queued":
     case "interrupted":
-      return { text: glyphs.queued, color: "dim" };
+      return { text: DIALOG_GLYPHS.queued, color: "dim" };
     case "paused":
-      return { text: glyphs.paused, color: "dim" };
+      return { text: DIALOG_GLYPHS.paused, color: "dim" };
     case "running":
-      return { text: glyphs.spinner[spinnerFrame % glyphs.spinner.length], color: "dim" };
+      return { text: SPINNER[0], color: "dim" };
   }
 }
 
@@ -150,8 +131,6 @@ export function subStatusAnnotations(
   return parts;
 }
 
-const lineWidth = (line: WorkflowCardLine) => line.reduce((sum, s) => sum + visibleWidth(s.text), 0);
-
 /** Place `right` flush to `width`, cutting `left` first so the stats survive. */
 function rightAlign(left: WorkflowCardLine, right: WorkflowCardLine, width: number): WorkflowCardLine {
   const rightWidth = lineWidth(right);
@@ -179,9 +158,8 @@ export function phaseListRows(options: {
   cursor?: number;
   capacity: number;
   width: number;
-  glyphs: WorkflowDialogGlyphs;
 }): WorkflowCardLine[] {
-  const { groups, selectedPhase, cursor, capacity, width, glyphs } = options;
+  const { groups, selectedPhase, cursor, capacity, width } = options;
   const rows: WorkflowCardLine[] = [];
   const digits = String(groups.length).length;
   const visible = windowRange(cursor ?? selectedPhase, groups.length, capacity);
@@ -196,14 +174,14 @@ export function phaseListRows(options: {
     // An unfinished phase shows its number where a finished one shows a glyph —
     // so the list doubles as a numbered plan of the run.
     const glyph =
-      group.status === "done" ? glyphs.tick
-      : group.status === "failed" ? glyphs.cross
+      group.status === "done" ? DIALOG_GLYPHS.tick
+      : group.status === "failed" ? DIALOG_GLYPHS.cross
       : String(i + 1);
     rows.push(
       rightAlign(
         [
           { text: " " },
-          { text: selected ? glyphs.pointer : " ", color: "accent" },
+          { text: selected ? DIALOG_GLYPHS.pointer : " ", color: "accent" },
           { text: " " },
           { text: glyph.padStart(digits), color },
           { text: " " },
@@ -300,20 +278,18 @@ export function agentRow(options: {
   selected: boolean;
   compact: boolean;
   width: number;
-  glyphs: WorkflowDialogGlyphs;
   runStatus: WorkflowRunStatus;
-  spinnerFrame: number;
   now: number;
   /** Live facts for a running agent with a record: shown on the wide panes. */
   live?: { turns?: number; tail?: string };
 }): WorkflowCardLine[] {
-  const { entry, selected, glyphs, width } = options;
+  const { entry, selected, width } = options;
   const display = displayState(entry, options.runStatus);
   const head: WorkflowCardLine = [
     { text: " " },
-    { text: selected ? glyphs.pointer : " ", color: "accent" },
+    { text: selected ? DIALOG_GLYPHS.pointer : " ", color: "accent" },
     { text: " " },
-    dialogRowGlyph(display, glyphs, options.spinnerFrame),
+    dialogRowGlyph(display),
     { text: " " },
     { text: entry.label, color: selected ? "accent" : undefined },
   ];

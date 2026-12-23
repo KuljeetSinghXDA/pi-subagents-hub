@@ -107,13 +107,6 @@ export function getAgentConfigIn(registry: Map<string, AgentConfig>, name: strin
   return key ? registry.get(key) : undefined;
 }
 
-/** Check if a type is valid and enabled (case-insensitive) in a registry. */
-function isValidTypeIn(registry: Map<string, AgentConfig>, type: string): boolean {
-  const key = resolveKeyIn(registry, type);
-  if (!key) return false;
-  return registry.get(key)?.enabled !== false;
-}
-
 /** Get all enabled type names in a registry (for spawning and tool descriptions). */
 export function getAvailableTypesIn(registry: Map<string, AgentConfig>): string[] {
   return [...registry.entries()]
@@ -244,25 +237,6 @@ export function getAllTypes(): string[] {
   return [...agents.keys()];
 }
 
-/** Get names of default agents currently in the registry. */
-export function getDefaultAgentNames(): string[] {
-  return [...agents.entries()]
-    .filter(([_, config]) => config.isDefault === true)
-    .map(([name]) => name);
-}
-
-/** Get names of user-defined agents (non-defaults) currently in the registry. */
-export function getUserAgentNames(): string[] {
-  return [...agents.entries()]
-    .filter(([_, config]) => config.isDefault !== true)
-    .map(([name]) => name);
-}
-
-/** Check if a type is valid and enabled (case-insensitive). */
-export function isValidType(type: string): boolean {
-  return isValidTypeIn(agents, type);
-}
-
 /** Tool names required for memory management. */
 const MEMORY_TOOL_NAMES = ["read", "write", "edit"];
 
@@ -304,35 +278,24 @@ export function getConfig(type: string): {
   skills: true | string[] | false;
   promptMode: "replace" | "append";
 } {
+  const project = (cfg: AgentConfig) => ({
+    displayName: cfg.displayName ?? cfg.name,
+    color: cfg.color,
+    description: cfg.description,
+    builtinToolNames: cfg.builtinToolNames ?? BUILTIN_TOOL_NAMES,
+    extensions: cfg.extensions,
+    excludeExtensions: cfg.excludeExtensions,
+    skills: cfg.skills,
+    promptMode: cfg.promptMode,
+  });
+
   const key = resolveKey(type);
   const config = key ? agents.get(key) : undefined;
-  if (config && config.enabled !== false) {
-    return {
-      displayName: config.displayName ?? config.name,
-      color: config.color,
-      description: config.description,
-      builtinToolNames: config.builtinToolNames ?? BUILTIN_TOOL_NAMES,
-      extensions: config.extensions,
-      excludeExtensions: config.excludeExtensions,
-      skills: config.skills,
-      promptMode: config.promptMode,
-    };
-  }
+  if (config && config.enabled !== false) return project(config);
 
   // Fallback for unknown/disabled types — general-purpose config
   const gp = agents.get("general-purpose");
-  if (gp && gp.enabled !== false) {
-    return {
-      displayName: gp.displayName ?? gp.name,
-      color: gp.color,
-      description: gp.description,
-      builtinToolNames: gp.builtinToolNames ?? BUILTIN_TOOL_NAMES,
-      extensions: gp.extensions,
-      excludeExtensions: gp.excludeExtensions,
-      skills: gp.skills,
-      promptMode: gp.promptMode,
-    };
-  }
+  if (gp && gp.enabled !== false) return project(gp);
 
   // Absolute fallback (should never happen)
   return {

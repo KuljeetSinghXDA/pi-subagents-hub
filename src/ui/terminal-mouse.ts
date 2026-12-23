@@ -27,41 +27,6 @@ const SGR_MOUSE_RE = /\x1b\[<(\d+);(\d+);(\d+)([Mm])/g;
 /** Logical lines scrolled per wheel notch (matches pi-tui's default). */
 const WHEEL_LINES_PER_NOTCH = 3;
 
-export interface ParsedMouseInput {
-  /**
-   * Summed wheel movement in logical lines; negative scrolls up. Zero when the
-   * chunk carried mouse data but no wheel motion (clicks, moves, releases).
-   */
-  wheelDelta: number;
-  /** Whether the chunk contained any mouse report — the bytes must be consumed. */
-  sawMouse: boolean;
-}
-
-/**
- * Extract mouse-wheel movement from a raw input chunk.
- *
- * The chunk may mix key data and several reports (terminals batch), and may
- * carry non-wheel mouse events; callers consume the whole chunk whenever
- * `sawMouse` is true so no escape bytes leak into the editor.
- */
-export function parseMouseInput(data: string): ParsedMouseInput {
-  if (!data.includes("\x1b[<")) return { wheelDelta: 0, sawMouse: false };
-  let wheelDelta = 0;
-  let sawMouse = false;
-  SGR_MOUSE_RE.lastIndex = 0;
-  for (let match = SGR_MOUSE_RE.exec(data); match !== null; match = SGR_MOUSE_RE.exec(data)) {
-    sawMouse = true;
-    const button = Number(match[1]);
-    // Wheel buttons carry bit 6 (64); the low two bits pick the direction.
-    if ((button & 64) === 0) continue;
-    const direction = button & 3;
-    if (direction === 0) wheelDelta -= WHEEL_LINES_PER_NOTCH; // wheel up
-    else if (direction === 1) wheelDelta += WHEEL_LINES_PER_NOTCH; // wheel down
-    // 2/3 are horizontal wheels — no vertical motion to report.
-  }
-  return { wheelDelta, sawMouse };
-}
-
 export interface TerminalMouseEvent {
   type: "press" | "drag" | "release" | "move" | "wheel";
   button: "left" | "middle" | "right" | "none";

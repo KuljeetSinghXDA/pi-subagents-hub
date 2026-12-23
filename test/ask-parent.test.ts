@@ -28,7 +28,7 @@ function record(over: Partial<AgentRecord> & { id: string }): AgentRecord {
 }
 
 function question(over: Partial<AgentQuestion> = {}): AgentQuestion {
-  return { id: "q-1", question: "which?", mode: "mailbox", state: "delivered", askedAt: 1_000, ...over };
+  return { id: "q-1", question: "which?", state: "delivered", askedAt: 1_000, ...over };
 }
 
 /** A session whose only used surface is `steer`. */
@@ -99,7 +99,6 @@ describe("ask_parent delivery", () => {
     const q = self.questions?.[0];
     expect(q?.id).toBe("q-1");
     expect(q?.state).toBe("delivered");
-    expect(q?.mode).toBe("mailbox");
     expect(owner.steer).toHaveBeenCalledTimes(1);
     const card = owner.steer.mock.calls[0]?.[0] as string;
     expect(card).toContain("[SUBAGENT QUESTION]");

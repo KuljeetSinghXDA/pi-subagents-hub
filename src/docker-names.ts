@@ -226,7 +226,7 @@ export function generateDockerName(taken?: ReadonlySet<string>): string {
   const adj = ADJECTIVES[Math.floor(Math.random() * ADJECTIVES.length)];
   const noun = NOUNS[Math.floor(Math.random() * NOUNS.length)];
   const base = `${adj}-${noun}`;
-  if (!taken) return base;
+  if (!taken?.has(base.toLowerCase())) return base;
 
   let n = 2;
   while (taken.has(`${base}-${n}`.toLowerCase()) && n < 1000) {

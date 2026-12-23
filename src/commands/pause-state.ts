@@ -1,5 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { type AgentManager, isTopLevelAgent } from "../agent-manager.js";
+import { NOTIFICATION_MESSAGE_TYPE } from "../agent-record-entry.js";
 import { buildNotificationDetails, formatTaskNotification, getStatusLabel } from "../entry/renderers.js";
 import {
   type CapturedResultStatus,
@@ -285,7 +286,7 @@ export class ParkGateController {
     const footer = `\nFull transcript available at: ${entry.sessionFile}`;
     if (live) {
       this.holdWhileParked(() => pi.sendMessage<NotificationDetails>({
-        customType: "subagent-notification",
+        customType: NOTIFICATION_MESSAGE_TYPE,
         content: formatTaskNotification(live, 500, showCost) + footer,
         display: true,
         details: buildNotificationDetails(live, agentActivity.get(live.id)),
@@ -305,7 +306,7 @@ export class ParkGateController {
     ].join("\n") + footer;
 
     this.holdWhileParked(() => pi.sendMessage<NotificationDetails>({
-      customType: "subagent-notification",
+      customType: NOTIFICATION_MESSAGE_TYPE,
       content,
       display: true,
       details: {

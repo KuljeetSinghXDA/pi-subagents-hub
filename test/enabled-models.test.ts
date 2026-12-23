@@ -1,8 +1,26 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
-import { afterEach, beforeEach, describe, expect, it } from "vitest";
-import { type ModelRegistryRef, readEnabledModels, resolveEnabledModels } from "../src/enabled-models.js";
+import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+const fsCalls = vi.hoisted(() => ({ reads: [] as string[], stats: [] as string[] }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: (...args: Parameters<typeof actual.readFileSync>) => {
+      fsCalls.reads.push(String(args[0]));
+      return actual.readFileSync(...args);
+    },
+    statSync: (...args: Parameters<typeof actual.statSync>) => {
+      fsCalls.stats.push(String(args[0]));
+      return actual.statSync(...args);
+    },
+  };
+});
+
+import { type ModelRegistryRef, readEnabledModels, resolveEnabledModels, resolveEnabledModelsForCwd } from "../src/enabled-models.js";
 
 /** Mock models matching typical registry shape. */
 const MODELS = [
@@ -102,6 +120,30 @@ describe("readEnabledModels", () => {
     writeProject({ enabledModels: "anthropic/claude-haiku-4-5" });
     // Project's non-array enabledModels is invalid → falls back to global; global empty → undefined
     expect(readEnabledModels(projectDir)).toBeUndefined();
+  });
+
+  it("caches parsed fields by path+mtime+size and stats each settings file once per check", () => {
+    writeProject({ enabledModels: ["anthropic/claude-haiku-4-5"] });
+    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-haiku-4-5"]);
+
+    fsCalls.reads.length = 0;
+    fsCalls.stats.length = 0;
+    expect(readEnabledModels(projectDir)).toEqual(["anthropic/claude-haiku-4-5"]);
+    expect(fsCalls.reads.filter((p) => p.endsWith("settings.json"))).toEqual([]);
+    expect(fsCalls.stats.filter((p) => p.endsWith("settings.json"))).toHaveLength(1);
+
+    fsCalls.reads.length = 0;
+    fsCalls.stats.length = 0;
+    expect(resolveEnabledModelsForCwd(makeRegistry(), projectDir))
+      .toEqual(new Set(["anthropic/claude-haiku-4-5"]));
+    expect(fsCalls.reads.filter((p) => p.endsWith("settings.json"))).toEqual([]);
+    expect(fsCalls.stats.filter((p) => p.endsWith("settings.json"))).toHaveLength(2);
+
+    writeProject({ enabledModels: ["google/gemma-4-31b-it", "anthropic/claude-opus-4-6"] });
+    fsCalls.reads.length = 0;
+    expect(resolveEnabledModelsForCwd(makeRegistry(), projectDir))
+      .toEqual(new Set(["google/gemma-4-31b-it", "anthropic/claude-opus-4-6"]));
+    expect(fsCalls.reads.filter((p) => p.endsWith("settings.json"))).toHaveLength(1);
   });
 });
 

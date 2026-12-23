@@ -30,14 +30,10 @@ export interface PreloadedSkill {
   content: string;
 }
 
-export function preloadSkills(skillNames: string[], cwd: string): PreloadedSkill[] {
-  return skillNames.map((name) => ({ name, content: loadSkillContent(name, cwd) }));
-}
+/** Skill-directory name -> SKILL.md paths in BFS traversal order. */
+type SkillDirectoryIndex = Map<string, string[]>;
 
-function loadSkillContent(name: string, cwd: string): string {
-  if (isUnsafeName(name)) {
-    return `(Skill "${name}" skipped: name contains path traversal characters)`;
-  }
+export function preloadSkills(skillNames: string[], cwd: string): PreloadedSkill[] {
   const roots = [
     join(cwd, ".pi", "skills"), // project — Pi standard
     join(cwd, ".agents", "skills"), // project — Agent Skills spec
@@ -45,23 +41,42 @@ function loadSkillContent(name: string, cwd: string): string {
     join(homedir(), ".agents", "skills"), // user — Agent Skills spec
     join(homedir(), ".pi", "skills"), // legacy global, pre-Pi
   ];
+  const indexes = new Map<string, SkillDirectoryIndex>();
+  return skillNames.map((name) => ({ name, content: loadSkillContent(name, roots, indexes) }));
+}
+
+function loadSkillContent(name: string, roots: string[], indexes: Map<string, SkillDirectoryIndex>): string {
+  if (isUnsafeName(name)) {
+    return `(Skill "${name}" skipped: name contains path traversal characters)`;
+  }
   for (const root of roots) {
-    const content = findInRoot(root, name);
-    if (content !== undefined) return content;
+    if (isSymlink(root)) continue; // reject symlinked roots entirely
+    const flat = safeReadFile(join(root, `${name}.md`))?.trim();
+    if (flat !== undefined) return flat;
+    const paths = indexFor(root, indexes).get(name);
+    if (paths) {
+      for (const skillMd of paths) {
+        const content = safeReadFile(skillMd)?.trim();
+        if (content !== undefined) return content;
+      }
+    }
   }
   return `(Skill "${name}" not found in .pi/skills/, .agents/skills/, or global skill locations)`;
 }
 
-function findInRoot(root: string, name: string): string | undefined {
-  if (isSymlink(root)) return undefined; // reject symlinked roots entirely
-  const flat = safeReadFile(join(root, `${name}.md`))?.trim();
-  if (flat !== undefined) return flat;
-  return findSkillDirectory(root, name);
+function indexFor(root: string, indexes: Map<string, SkillDirectoryIndex>): SkillDirectoryIndex {
+  let index = indexes.get(root);
+  if (!index) {
+    index = buildSkillDirectoryIndex(root);
+    indexes.set(root, index);
+  }
+  return index;
 }
 
-/** BFS under `root` for a directory named `name` containing `SKILL.md`. Pi-conforming filters. */
-function findSkillDirectory(root: string, name: string): string | undefined {
-  if (!existsSync(root)) return undefined;
+/** BFS under `root` for skill directories. Pi-conforming filters. */
+function buildSkillDirectoryIndex(root: string): SkillDirectoryIndex {
+  const index: SkillDirectoryIndex = new Map();
+  if (!existsSync(root)) return index;
   const queue: string[] = [root];
 
   while (queue.length > 0) {
@@ -85,18 +100,15 @@ function findSkillDirectory(root: string, name: string): string | undefined {
       // Symlinked dirs already filtered by entry.isDirectory() — Dirent uses lstat semantics.
       const path = join(current, entry.name);
       const skillMd = join(path, "SKILL.md");
-      const isSkillDir = existsSync(skillMd);
-
-      if (isSkillDir) {
-        if (entry.name === name) {
-          const content = safeReadFile(skillMd)?.trim();
-          if (content !== undefined) return content;
-        }
+      if (existsSync(skillMd)) {
+        const paths = index.get(entry.name);
+        if (paths) paths.push(skillMd);
+        else index.set(entry.name, [skillMd]);
         continue; // Pi rule: skills don't nest — don't descend into a skill dir
       }
 
       queue.push(path);
     }
   }
-  return undefined;
+  return index;
 }

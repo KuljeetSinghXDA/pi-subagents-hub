@@ -119,14 +119,11 @@ export async function deliverQuestionAnswer(
   q.answeredBy = answeredBy;
   const message = formatAnswerSteer(q);
 
+  // One delivery path for every caller: the queue-while-no-session and the
+  // steer-fallback rules live in queueOrSteerAgent, not twice.
   try {
-    if (!record.session) {
-      record.pendingSteers = [...(record.pendingSteers ?? []), message];
-    } else if (steer) {
-      await steer(record.session, message);
-    } else {
-      await record.session.steer(message);
-    }
+    const delivery = await queueOrSteerAgent({ record, message, steer });
+    if ("error" in delivery) throw new Error(delivery.error);
     return { success: true };
   } catch (err) {
     q.state = priorState;

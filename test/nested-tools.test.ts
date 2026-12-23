@@ -116,6 +116,12 @@ describe("child-safe nested Agent tools", () => {
     expect(agent.description).not.toContain("Use it for callers");
   });
 
+  it("does not read the branch registry until the description is read", () => {
+    const [agent] = tools();
+    writeAgent("late", "", "Added after construction.");
+    expect(agent.description).toContain("- late: Added after construction.");
+  });
+
   it.each([false, true])("waits for terminal cleanup before consuming nested output with wait=%s", async wait => {
     let finish!: () => void;
     const record = { id: "child-1", type: "scout", status: "completed", result: "done", parentAgentId: "parent-1", resultConsumed: false, worktree: { path: "/retained/agent" },

@@ -14,6 +14,7 @@ vi.mock("../src/worktree.js", () => ({
 }));
 
 import { resumeAgent, runAgent } from "../src/agent-runner.js";
+import { waitForRecord } from "../src/manager/wait-for-record.js";
 import { createAskAnswerTools, createNestedSubagentTools } from "../src/nested-tools.js";
 import { createGetResultTool } from "../src/tools/inspect-tools.js";
 import { cleanupWorktree, createWorktree } from "../src/worktree.js";
@@ -248,7 +249,7 @@ describe("manager reliability regressions", () => {
     expect(record.error).toBe(failed
       ? "run broke\nWorktree cleanup failed: cleanup broke"
       : "Worktree cleanup failed: cleanup broke");
-    expect(manager.runningBackground).toBe(0);
+    expect((manager as any).pool.runningBackground).toBe(0);
   });
 
   it("reaps never-started agents after individual abort and abortAll", async () => {
@@ -307,7 +308,7 @@ describe("manager reliability regressions", () => {
     await manager.waitForAll();
     expect(manager.getRecord(b)!.status).toBe("error");
     expect(manager.getRecord(c)!.status).toBe("completed");
-    expect(manager.runningBackground).toBe(0);
+    expect((manager as any).pool.runningBackground).toBe(0);
     report.mockRestore();
   });
 
@@ -333,5 +334,45 @@ describe("manager reliability regressions", () => {
     await manager.resume(id, "background", undefined, { isBackground: true });
     await record.promise;
     expect(record.toolUses).toBe(3);
+  });
+});
+
+describe("waitForRecord", () => {
+  it("awaits a queued record's startGate instead of polling", async () => {
+    vi.useFakeTimers();
+    try {
+      let release!: () => void;
+      const record = { id: "x", status: "queued", startGate: new Promise<void>(resolve => { release = resolve; }) } as any;
+      let resolved = false;
+      const waiting = waitForRecord(record).then(() => { resolved = true; });
+      await Promise.resolve();
+      await Promise.resolve();
+      expect(resolved).toBe(false);
+      expect(vi.getTimerCount()).toBe(0);
+
+      record.status = "running";
+      record.promise = Promise.resolve("");
+      record.startGate = undefined;
+      release();
+      await waiting;
+      expect(resolved).toBe(true);
+    } finally {
+      vi.useRealTimers();
+    }
+  });
+
+  it("clears its poll timer when the caller cancels", async () => {
+    vi.useFakeTimers();
+    try {
+      const record = { id: "y", status: "running" } as any;
+      const controller = new AbortController();
+      const waiting = waitForRecord(record, controller.signal).catch(error => error);
+      expect(vi.getTimerCount()).toBe(1);
+      controller.abort();
+      await expect(waiting).resolves.toBe(controller.signal.reason);
+      expect(vi.getTimerCount()).toBe(0);
+    } finally {
+      vi.useRealTimers();
+    }
   });
 });

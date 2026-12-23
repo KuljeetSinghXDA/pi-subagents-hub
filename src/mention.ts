@@ -1,6 +1,5 @@
 /**
- * mention.ts — the `@handle` grammar for messaging a subagent from the prompt.
- *
+ * mention.ts — the `@handle` grammar for messaging a subagent from the prompt. *
  * Claude Code lets you type `@code-review take another look` at the prompt and
  * routes the message to that agent instead of the main model. Its grammar is
  * reproduced here so the two behave identically:
@@ -19,6 +18,8 @@
  * latest-wins, which is a different thing and not how names are allocated.
  */
 
+import type { MentionResolution } from "./types.js";
+
 /**
  * Suggestion trigger: `@` at a token boundary plus the partial handle typed so
  * far. Ported from Claude Code, including the CJK sentence-ending punctuation
@@ -28,6 +29,22 @@ export const MENTION_TRIGGER = /(^|[\s。、？！])@([\w-]*)$/;
 
 /** Send grammar: leading `@handle`, then a non-empty message. */
 const MENTION_SEND = /^@([\w-]+)\s+([\s\S]+)$/;
+
+/**
+ * Resolve a typed handle — `@handle`, `handle` or the `@agent-<name>` alias — to
+ * the agent it names: the handle as written first, so an agent genuinely called
+ * `agent-foo` still wins over `@agent-` + `foo`, then the alias. The one lookup
+ * every surface shares (the prompt hook, `/agents <verb> @handle` and the
+ * tools), so an alias that works in one works in all of them.
+ */
+export function resolveMentionTarget(
+  manager: { resolveMention(name: string): MentionResolution | undefined },
+  ref: string,
+): MentionResolution | undefined {
+  const handle = ref.replace(/^@/, "").trim();
+  const alias = stripAgentPrefix(handle);
+  return manager.resolveMention(handle) ?? (alias ? manager.resolveMention(alias) : undefined);
+}
 
 /**
  * Upper bound on a handle, matching Claude Code's `dSS`. Nothing here generates

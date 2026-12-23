@@ -31,12 +31,12 @@ const workerSource = readFileSync(
   "utf8",
 );
 /** The runtime sources the prose makes claims about; each new claim anchors back here. */
-const runtimeSource = readFileSync(
-  fileURLToPath(new URL("../src/workflow/runtime.ts", import.meta.url)),
-  "utf8",
-);
 const progressSource = readFileSync(
   fileURLToPath(new URL("../src/workflow/progress.ts", import.meta.url)),
+  "utf8",
+);
+const replaySource = readFileSync(
+  fileURLToPath(new URL("../src/workflow/workflow-replay.ts", import.meta.url)),
   "utf8",
 );
 
@@ -163,9 +163,9 @@ describe("the resume story it tells", () => {
   });
 
   it("warns that a journal using agent({ resume }) declines replay", () => {
-    // `runWorkflow`: journalResumes = entries.some(entry => entry.resumed)
-    // makes prefixIntact false for the whole journal, not one call.
-    expect(runtimeSource).toContain("journalEntries.some(entry => entry.resumed)");
+    // `WorkflowReplayEngine`'s default: a journal with any resumed entry makes
+    // prefixIntact false for the whole journal, not one call.
+    expect(replaySource).toContain("entries.some((entry) => entry.resumed)");
     expect(description).toContain("agent({ resume })");
   });
 

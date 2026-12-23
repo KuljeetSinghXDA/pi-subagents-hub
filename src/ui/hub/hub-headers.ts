@@ -21,7 +21,7 @@ import {
   getPromptModeLabel,
 } from "../agent-widget.js";
 import type { FleetWorkflow } from "../fleet-list.js";
-import { clampLine, type WorkflowCardLine } from "../workflow-card.js";
+import { clampLine, styleWorkflowCardLines, type WorkflowCardLine } from "../workflow-card.js";
 
 /**
  * The run-state glyph for a roster workflow row.
@@ -122,27 +122,7 @@ export function runHeaderLines(input: {
  * Paint the shared window's cells with this surface's theme.
  */
 export function paintWindow(lines: readonly WorkflowCardLine[], th: Theme, uiStyle?: UIStyle): string[] {
-  const isPi = uiStyle === "pi";
-  const defaultBg = isPi ? "toolPendingBg" : undefined;
-  return lines.map(line => {
-    return line
-      .map(segment => {
-        let text = segment.bold ? th.bold(segment.text) : segment.text;
-        if (segment.color) text = th.fg(segment.color, text);
-        const bg = segment.bg ?? defaultBg;
-        if (bg && typeof (th as any).bg === "function") {
-          text = (th as any).bg(bg, text);
-          if (typeof (th as any).getBgAnsi === "function") {
-            const bgAnsi = (th as any).getBgAnsi(bg);
-            if (bgAnsi && text.includes("\x1b[0m")) {
-              text = text.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
-            }
-          }
-        }
-        return text;
-      })
-      .join("");
-  });
+  return styleWorkflowCardLines(lines, th, uiStyle === "pi" ? "toolPendingBg" : undefined);
 }
 
 /** Left cell + a right-aligned tail, truncated hard so lines never wrap. */

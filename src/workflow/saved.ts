@@ -37,7 +37,7 @@
  * author never intended to write.
  */
 
-import { existsSync, readdirSync, readFileSync, statSync } from "node:fs";
+import { readdirSync, readFileSync, statSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { isSymlink, isUnsafeName, safeReadFile } from "../memory.js";
@@ -99,11 +99,19 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
     // A `!` entry in the declaring package's manifest. Only ever true for a path
     // under a package root, so the local roots pay one set lookup for it.
     if (isPackageResourceExcluded(path, cwd, "workflows")) continue;
-    const script = safeReadFile(path);
-    if (script === undefined) continue;
+    const candidate = readWorkflowCandidate(path);
+    if (candidate === undefined) continue;
+    if ("tooLarge" in candidate) {
+      return {
+        ok: false,
+        message:
+          `"${path}" is too large to be a workflow script (${candidate.tooLarge} bytes; the limit is ${MAX_SCRIPT_LENGTH}). ` +
+          "Nothing was run.",
+      };
+    }
     // Found the file, so stop looking — a shadowing name that turns out not to
     // be a workflow is worth reporting, not worth silently reaching past.
-    if (!hasMetaDeclaration(script)) {
+    if (!hasMetaDeclaration(candidate.script)) {
       return {
         ok: false,
         message:
@@ -111,7 +119,7 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
           "declaration. Nothing was run.",
       };
     }
-    return { ok: true, script, path };
+    return { ok: true, script: candidate.script, path };
   }
 
   // Last: a package that declared an individual file rather than a directory.
@@ -119,9 +127,17 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
   // instead — after every root, which keeps package scripts lowest-precedence.
   const declared = packageWorkflowFiles(cwd).get(trimmed);
   if (declared !== undefined) {
-    const script = safeReadFile(declared);
-    if (script !== undefined) {
-      if (!hasMetaDeclaration(script)) {
+    const candidate = readWorkflowCandidate(declared);
+    if (candidate !== undefined && "tooLarge" in candidate) {
+      return {
+        ok: false,
+        message:
+          `"${declared}" is too large to be a workflow script (${candidate.tooLarge} bytes; the limit is ${MAX_SCRIPT_LENGTH}). ` +
+          "Nothing was run.",
+      };
+    }
+    if (candidate !== undefined) {
+      if (!hasMetaDeclaration(candidate.script)) {
         return {
           ok: false,
           message:
@@ -129,7 +145,7 @@ export function readSavedWorkflow(name: string, cwd: string): SavedWorkflow {
             "declaration. Nothing was run.",
         };
       }
-      return { ok: true, script, path: declared };
+      return { ok: true, script: candidate.script, path: declared };
     }
   }
 
@@ -159,6 +175,13 @@ export function resolveWorkflowSource(
   if (path !== undefined && path !== "") {
     const resolved = isAbsolute(path) ? path : join(cwd, path);
     try {
+      const size = statSync(resolved).size;
+      if (size > MAX_SCRIPT_LENGTH) {
+        return {
+          ok: false,
+          message: `Workflow script "${resolved}" is too large (${size} bytes; the limit is ${MAX_SCRIPT_LENGTH}).`,
+        };
+      }
       return { ok: true, script: readFileSync(resolved, "utf-8"), path: resolved };
     } catch (err) {
       return {
@@ -176,7 +199,7 @@ export function resolveWorkflowSource(
 export function listSavedWorkflows(cwd: string): string[] {
   const names = new Set<string>();
   for (const root of savedWorkflowRoots(cwd)) {
-    if (!existsSync(root) || isSymlink(root)) continue;
+    if (isSymlink(root)) continue;
     let entries: string[];
     try {
       entries = readdirSync(root);
@@ -206,12 +229,31 @@ export function listSavedWorkflows(cwd: string): string[] {
  * file too large to be a workflow at all should not be pulled into memory just
  * to check its first line.
  */
-function isWorkflowFile(path: string): boolean {
+/** Read a named workflow candidate, refusing symlinks and oversized files before any read. */
+function readWorkflowCandidate(path: string): { script: string } | { tooLarge: number } | undefined {
+  if (isSymlink(path)) return undefined;
+  let size: number;
   try {
-    if (statSync(path).size > MAX_SCRIPT_LENGTH) return false;
+    size = statSync(path).size;
+  } catch {
+    return undefined;
+  }
+  if (size > MAX_SCRIPT_LENGTH) return { tooLarge: size };
+  const script = safeReadFile(path);
+  return script === undefined ? undefined : { script };
+}
+
+/** Whether `path` is stat-able and no larger than a workflow script may be. */
+function fitsScriptSize(path: string): boolean {
+  try {
+    return statSync(path).size <= MAX_SCRIPT_LENGTH;
   } catch {
     return false;
   }
+}
+
+function isWorkflowFile(path: string): boolean {
+  if (!fitsScriptSize(path)) return false;
   const source = safeReadFile(path);
   return source !== undefined && hasMetaDeclaration(source);
 }

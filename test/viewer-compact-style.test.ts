@@ -27,6 +27,15 @@ function mockTui(rows = 40, columns = 120) {
   return { terminal: { rows, columns }, requestRender: vi.fn() } as any;
 }
 
+/** Embedded host with the viewport height the old windowed overlay left for content. */
+function host(rows = 40, over: Record<string, unknown> = {}) {
+  return {
+    viewportRows: Math.max(1, Math.floor((rows * 70) / 100) - 6),
+    onBack: vi.fn(),
+    ...over,
+  };
+}
+
 function mockSession(messages: any[]) {
   let listener: ((event: any) => void) | undefined;
   return {
@@ -61,14 +70,7 @@ function renderCompact(messages: any[], over: Partial<AgentRecord> = {}, activit
     mockRecord(over),
     activity,
     theme as any,
-    vi.fn(),
-    undefined,
-    undefined,
-    undefined,
-    false,
-    "auto",
-    undefined,
-    { viewerStyle },
+    host(40, { viewerStyle }),
   );
   return viewer.render(120);
 }
@@ -136,14 +138,7 @@ describe("compact viewer style (viewerStyle: compact)", () => {
       mockRecord(),
       undefined,
       theme as any,
-      vi.fn(),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      "auto",
-      undefined,
-      { viewerStyle: () => "compact" },
+      host(40, { viewerStyle: () => "compact" }),
     );
     viewer.focused = true;
     viewer.handleInput("o");
@@ -167,14 +162,7 @@ describe("compact viewer style (viewerStyle: compact)", () => {
       mockRecord({ status: "running" }),
       undefined,
       theme as any,
-      vi.fn(),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      "auto",
-      undefined,
-      { viewerStyle: () => "compact" },
+      host(40, { viewerStyle: () => "compact" }),
     );
     expect(plain(viewer.render(120))).toContain("○ awaiting result");
 
@@ -217,14 +205,7 @@ describe("compact viewer style (viewerStyle: compact)", () => {
       mockRecord(),
       undefined,
       theme as any,
-      vi.fn(),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      "auto",
-      undefined,
-      { viewerStyle: () => "compact" },
+      host(120, { viewerStyle: () => "compact" }),
     );
     const out = plain(viewer.render(120));
     expect(out).toContain("$ npm test");
@@ -260,14 +241,7 @@ describe("compact viewer style (viewerStyle: compact)", () => {
       mockRecord(),
       undefined,
       theme as any,
-      vi.fn(),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      "auto",
-      undefined,
-      { viewerStyle: () => "compact" },
+      host(40, { viewerStyle: () => "compact" }),
     );
     // Inner width: the claude-style frame costs the rails and two spaces.
     for (const line of viewer.render(60)) {
@@ -288,14 +262,7 @@ describe("compact viewer style (viewerStyle: compact)", () => {
       mockRecord(),
       undefined,
       theme as any,
-      vi.fn(),
-      undefined,
-      undefined,
-      undefined,
-      false,
-      "auto",
-      undefined,
-      { viewerStyle: () => style },
+      host(40, { viewerStyle: () => style }),
     );
     expect(plain(viewer.render(120))).toContain("[User]");
     style = "chat";
@@ -356,6 +323,37 @@ describe("buildCompactTranscript", () => {
       invalidate: () => {},
       state: createCompactRenderState(),
     })).toEqual([]);
+  });
+
+  it("keeps one Markdown parser per text run when text and thinking alternate", () => {
+    const state = createCompactRenderState();
+    const msg = {
+      role: "assistant",
+      content: [
+        { type: "text", text: "First answer." },
+        { type: "thinking", thinking: "a thought" },
+        { type: "text", text: "Second answer." },
+      ],
+    };
+    const ctx = {
+      session: mockSession([msg]),
+      record: mockRecord(),
+      activity: undefined,
+      theme: theme as any,
+      markdownTheme: markdownTheme as any,
+      partials: new Map(),
+      expanded: false,
+      invalidate: () => {},
+      state,
+    };
+    const first = buildCompactTranscript(120, ctx);
+    expect(first.join("\n")).toContain("First answer.");
+    expect(first.join("\n")).toContain("Second answer.");
+    const runs = state.markdown.get(msg)!;
+    expect(runs.size).toBe(2);
+    const entries = [...runs.values()];
+    buildCompactTranscript(120, ctx);
+    expect([...state.markdown.get(msg)!.values()]).toEqual(entries);
   });
 
   it("shows a live partial under a running call", () => {

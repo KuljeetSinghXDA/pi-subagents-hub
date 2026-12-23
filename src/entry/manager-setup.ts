@@ -5,7 +5,6 @@ import { syncPauseManifest } from "../commands/pause-continue.js";
 import type { ParkGateController } from "../commands/pause-state.js";
 import type { CompletionOutbox } from "../completion-outbox.js";
 import { GroupJoinManager } from "../group-join.js";
-import { resolveJoinMode } from "../invocation-config.js";
 import { gateOf } from "../manager/manager-types.js";
 import { createOutputFilePath, ensureOutputFile, streamToOutputFile } from "../output-file.js";
 import { toSubagentInfo } from "../subagent-info.js";
@@ -73,8 +72,6 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
   } = deps;
 
   const widget = {
-    markFinished: (id: string) => getWidget().markFinished(id),
-    markRunning: (id: string) => getWidget().markRunning(id),
     update: () => getWidget().update(),
     ensureTimer: () => getWidget().ensureTimer(),
   };
@@ -88,7 +85,6 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
   function sendIndividualNudge(record: AgentRecord) {
     const activity = agentActivity.get(record.id);
     agentActivity.delete(record.id);
-    widget.markFinished(record.id);
     fleet.onAgentFinished(record.id);
     try {
       const footer = record.outputFile ? `\nFull transcript available at: ${record.outputFile}` : '';
@@ -107,7 +103,6 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
       for (const r of records) {
         activities.set(r.id, agentActivity.get(r.id));
         agentActivity.delete(r.id);
-        widget.markFinished(r.id);
         fleet.onAgentFinished(r.id);
       }
 
@@ -241,7 +236,6 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
 
     if (record.resultConsumed) {
       agentActivity.delete(record.id);
-      widget.markFinished(record.id);
       fleet.onAgentFinished(record.id);
       widget.update();
       return;
@@ -335,7 +329,7 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
     const id = existing.id;
     const isTopLevel = isTopLevelAgent(existing);
     const isGated = gateOf(existing)?.closed === true;
-    const joinMode = isTopLevel ? resolveJoinMode(getDefaultJoinMode(), true) : undefined;
+    const joinMode = isTopLevel ? getDefaultJoinMode() : undefined;
     const transcriptAnchor = existing.session?.messages.length ?? 0;
 
     let bgState = agentActivity.get(id);
@@ -373,7 +367,6 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
       if (isTopLevel && opts.toolCallId !== undefined) joinTurnGroup(id, joinMode);
       if (bgState) agentActivity.set(id, bgState);
       if (isTopLevel) {
-        widget.markRunning(id);
         widget.ensureTimer();
         widget.update();
       }

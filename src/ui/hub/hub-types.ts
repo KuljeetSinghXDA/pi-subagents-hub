@@ -2,9 +2,9 @@
  * hub-types.ts — Types, interfaces, constants, and basic formatting helpers for AgentHub.
  */
 
-import type { ScrollViewScrollbar } from "@earendil-works/pi-tui";
 import type { AgentManager } from "../../agent-manager.js";
 import type { AgentRecord, UIStyle, ViewerStyle } from "../../types.js";
+import { buildPhaseGroups, type PhaseGroup } from "../../workflow/progress.js";
 import type { AgentActivity, Theme } from "../agent-widget.js";
 import type { ViewerBackgroundAction } from "../conversation-viewer.js";
 import type { FleetWorkflow } from "../fleet-list.js";
@@ -16,6 +16,27 @@ import type { WorkflowDialogSource } from "../workflow-view.js";
 export const FINISHED_LINGER_MS = 4000;
 /** Re-render cadence so elapsed/activity/stats tick while the hub is open. */
 export const TICK_MS = 200;
+
+/**
+ * Live workflow runs, plus recently settled ones — the one visibility rule the
+ * hub roster and the fleet list share.
+ */
+export function visibleWorkflows(source: readonly FleetWorkflow[] | undefined): FleetWorkflow[] {
+  if (source === undefined) return [];
+  const now = Date.now();
+  return [...source]
+    .filter(run =>
+      run.status === "running"
+      || run.status === "paused"
+      || (run.completedAt != null && now - run.completedAt < FINISHED_LINGER_MS)
+    )
+    .sort((a, b) => a.startedAt - b.startedAt);
+}
+
+/** The phase groups of a run source — collapsed once by the row builders. */
+export function runGroups(source: WorkflowDialogSource | undefined): PhaseGroup[] {
+  return source ? buildPhaseGroups(source.progress, source.meta?.phases) : [];
+}
 
 /**
  * The roster's top-level group headers, in display order.
@@ -57,14 +78,14 @@ export interface PageFooterKeys {
  */
 export const PAGE_KEYS: Record<HubPage, PageFooterKeys> = {
   R: {
-    actions: ["Enter steer", "x stop", "m md"],
+    actions: ["Enter steer", "x stop"],
     hints: ["PgUp/PgDn", "j scroll", "o expand", "l log", "p pause", "c copy"],
     esc: "close",
   },
   SL: { actions: ["x stop"], hints: ["↑↓ scroll", "c copy tail", "p pause agent"], esc: "back" },
   W: { actions: [], hints: ["↑↓ item", "PgUp/PgDn item", "⏎ agent", "l run log", "s stop run"], esc: "roster" },
   WA: {
-    actions: ["Enter steer", "x stop", "m md"],
+    actions: ["Enter steer", "x stop"],
     hints: ["PgUp/PgDn", "j scroll", "o expand", "l log", "p pause", "c copy"],
     esc: "back",
   },
@@ -80,7 +101,6 @@ export const R_RUN_KEYS: PageFooterKeys = {
 };
 
 export const TD_ACTIONS = ["c copy diff", "o collapse"] as const;
-export const TD_REPLACED_ACTION = "m md";
 export const TD_DROPPED_HINT = "o expand";
 
 /** The hub window's refuse/single-pane/two-pane thresholds (spec size ladder). */
@@ -178,7 +198,6 @@ export interface AgentHubDeps {
   notify?: (message: string, type?: "info" | "warning" | "error") => void;
   pauseAgent?: (id: string) => string | undefined;
   resumeAgent?: (id: string) => boolean;
-  scrollbarMode?: () => ScrollViewScrollbar;
   backgroundAction?: (record: AgentRecord, notify: (message: string) => void) => ViewerBackgroundAction;
   uiStyle?: () => UIStyle;
   /** Transcript rendering for the hub's conversation viewer; read at render time. */

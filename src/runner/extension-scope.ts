@@ -30,6 +30,11 @@ export function extensionCanonicalName(extPath: string): string {
   return name.toLowerCase();
 }
 
+/** Package-name lookups walk directories reading `package.json`; cache them per extension path. */
+const packageNameCache = new Map<string, string | undefined>();
+/** Canonical-name sets, likewise fixed once an extension path has been seen. */
+const canonicalNamesCache = new Map<string, string[]>();
+
 /**
  * The unscoped, lowercased npm short name of the pi package that DECLARES
  * `extPath` as an extension entry — as that file, or as a directory containing
@@ -39,6 +44,13 @@ export function extensionCanonicalName(extPath: string): string {
 function extensionPackageName(extPath: string): string | undefined {
   // `builtin:<name>` names no file; climbing from it would read the process cwd's manifest.
   if (extPath.startsWith("builtin:")) return undefined;
+  if (packageNameCache.has(extPath)) return packageNameCache.get(extPath);
+  const name = readExtensionPackageName(extPath);
+  packageNameCache.set(extPath, name);
+  return name;
+}
+
+function readExtensionPackageName(extPath: string): string | undefined {
   const entry = resolve(extPath);
   let dir = dirname(extPath);
   for (;;) {
@@ -81,6 +93,8 @@ function extensionPackageName(extPath: string): string | undefined {
  * declares this entry, that package's unscoped short name (`@scope/foo` → `foo`).
  */
 export function extensionCanonicalNames(extPath: string): string[] {
+  const cached = canonicalNamesCache.get(extPath);
+  if (cached !== undefined) return cached;
   const canonical = extensionCanonicalName(extPath);
   const pkg = extensionPackageName(extPath);
   const names = pkg && pkg !== canonical ? [canonical, pkg] : [canonical];
@@ -90,6 +104,7 @@ export function extensionCanonicalNames(extPath: string): string[] {
   // the fork's bare name, so `mcp` and `builtin:mcp` both match.
   const raw = extPath.toLowerCase();
   if (extPath.startsWith("builtin:") && !names.includes(raw)) names.push(raw);
+  if (!extPath.startsWith("builtin:")) canonicalNamesCache.set(extPath, names);
   return names;
 }
 
@@ -189,13 +204,11 @@ const MCP_BRIDGE_TOOL_NAMES = new Set(["codemode", "tool_search"]);
 
 const isMcpToolName = (name: string) => name.startsWith("mcp__") || MCP_RESOURCE_TOOL_NAMES.has(name);
 
-/** Whether `name` matches one of the `tools:` `mcp__` entries: an exact name or a `*` pattern. */
-function matchesToolPattern(name: string, patterns: readonly string[]): boolean {
-  return patterns.some((p) =>
-    p.includes("*")
-      ? new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`).test(name)
-      : p === name,
-  );
+/** Compile one `tools:` `mcp__` entry once: an exact name or a `*` pattern. */
+function compileToolPattern(p: string): (name: string) => boolean {
+  if (!p.includes("*")) return (name) => name === p;
+  const pattern = new RegExp(`^${p.split("*").map((s) => s.replace(/[.+?^${}()|[\]\\]/g, "\\$&")).join(".*")}$`);
+  return (name) => pattern.test(name);
 }
 
 /**
@@ -219,8 +232,9 @@ export function installExtensionToolScope(
 ): void {
   const { loader, toolNames, disallowedSet, extNames, narrowing, mcpToolPatterns, readmitToolNames, nestedCallGate, handlerOnlyPaths } =
     ctx;
+  const mcpMatchers = mcpToolPatterns?.map(compileToolPattern);
 
-  const inScope = (): Set<string> => {
+  const computeScope = (): Set<string> => {
     const keep = new Set(toolNames.filter((t) => !disallowedSet?.has(t)));
     const optInActive = extNames.size > 0;
     for (const extension of loader.getExtensions().extensions) {
@@ -237,14 +251,14 @@ export function installExtensionToolScope(
     // Bare `mcp__` entries, as in pi's `--tools`: only matching MCP tools stay, from
     // whichever extension serves them (pi's MCP or an adapter), even one the `ext:`
     // opt-in left out — and so do the bridges that reach them.
-    if (mcpToolPatterns) {
+    if (mcpMatchers) {
       for (const name of keep) {
-        if (isMcpToolName(name) && !matchesToolPattern(name, mcpToolPatterns)) keep.delete(name);
+        if (isMcpToolName(name) && !mcpMatchers.some((matches) => matches(name))) keep.delete(name);
       }
       for (const extension of loader.getExtensions().extensions) {
         for (const name of extension.tools.keys()) {
           if (disallowedSet?.has(name)) continue;
-          if (MCP_BRIDGE_TOOL_NAMES.has(name) || matchesToolPattern(name, mcpToolPatterns)) keep.add(name);
+          if (MCP_BRIDGE_TOOL_NAMES.has(name) || mcpMatchers.some((matches) => matches(name))) keep.add(name);
         }
       }
     }
@@ -263,8 +277,13 @@ export function installExtensionToolScope(
     ...(mcpToolPatterns ?? []).filter((p) => !p.includes("*")),
   ]);
 
+  // The loader's extension set is fixed after bindExtensions; recompute the
+  // allowed set only where renarrow does (`turn_end`), and let the call gates
+  // read the cached result instead of walking every extension per call.
+  let allowed = computeScope();
+
   const renarrow = () => {
-    const allowed = inScope();
+    allowed = computeScope();
     const current = session.getActiveToolNames();
     const active = new Set(current);
     const next = session.getAllTools()
@@ -286,11 +305,11 @@ export function installExtensionToolScope(
     if (event.type === "turn_end") renarrow();
   });
 
-  nestedCallGate.allows = (name) => inScope().has(name);
+  nestedCallGate.allows = (name) => allowed.has(name);
 
   const priorBeforeToolCall = session.agent.beforeToolCall;
   session.agent.beforeToolCall = async (context, signal) => {
-    if (!inScope().has(context.toolCall.name)) {
+    if (!allowed.has(context.toolCall.name)) {
       return {
         block: true,
         reason: `Tool "${context.toolCall.name}" is not available to this subagent.`,

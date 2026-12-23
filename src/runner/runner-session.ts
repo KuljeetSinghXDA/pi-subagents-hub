@@ -5,7 +5,7 @@
 import { dirname, join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
-import { type AssistantMessageEventStream, type Message, type Model } from "@earendil-works/pi-ai";
+import { type AssistantMessageEventStream, type Message, type Model, type StreamOptions, type TranscriptContext } from "@earendil-works/pi-ai";
 import { streamSimple } from "@earendil-works/pi-ai/compat";
 import { builtinModels } from "@earendil-works/pi-ai/providers/all";
 import {
@@ -80,7 +80,7 @@ import {
   getRememberAgents,
   getSessionLayout,
   resolveDefaultModel,
-  resolveEffectiveMaxTurns,
+  resolveMaxTurns,
 } from "./runner-settings.js";
 import {
   buildSessionToolLoadout,
@@ -120,6 +120,19 @@ interface CreateSessionParams {
   readmitToolNames: Set<string>;
   requiredExtensionPaths: Set<string>;
   options: RunOptions;
+}
+
+/** Run cleanup steps in order, continuing past failures; the last failure wins. */
+async function runCleanupSteps(steps: Array<() => Promise<void> | void>): Promise<void> {
+  const errors: unknown[] = [];
+  for (const step of steps) {
+    try {
+      await step();
+    } catch (err) {
+      errors.push(err);
+    }
+  }
+  if (errors.length > 0) throw errors[errors.length - 1];
 }
 
 /**
@@ -331,9 +344,18 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
     },
     signal: options.signal,
     resolveCallId: (toolName: string, api: any) => {
-      const lastAssistant =
-        (session.state?.streamingMessage?.role === "assistant" ? session.state.streamingMessage : undefined) ??
-        ([...session.messages].reverse().find((m: any) => m.role === "assistant") as any);
+      let lastAssistant: any = session.state?.streamingMessage?.role === "assistant"
+        ? session.state.streamingMessage
+        : undefined;
+      if (lastAssistant === undefined) {
+        for (let i = session.messages.length - 1; i >= 0; i--) {
+          const message = session.messages[i] as any;
+          if (message.role === "assistant") {
+            lastAssistant = message;
+            break;
+          }
+        }
+      }
       const pendingCall = lastAssistant?.content?.find(
         (c: any) =>
           c.type === "toolCall" &&
@@ -549,11 +571,12 @@ async function executeDurableAgentPrompt(
   }
 
   clearDurableContextUsage(session);
+  const maxTurns = resolveMaxTurns(type, { explicit: options.maxTurns });
   // Native continuation must retain Pi's persistence, queues and usage events.
   if (prompt === undefined) {
     const collector = collectResponseText(session);
     const startIndex = session.messages.length;
-    const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(type, options.maxTurns) });
+    const run = observeRun(session, { ...options, maxTurns });
     const onAbort = () => { void session.abort(); };
     options.signal?.addEventListener("abort", onAbort, { once: true });
     setSessionAbortHandler(session, () => { void session.abort(); });
@@ -590,10 +613,8 @@ async function executeDurableAgentPrompt(
   const streamingDescriptor = Object.getOwnPropertyDescriptor(session, "isStreaming");
   const idleDescriptor = Object.getOwnPropertyDescriptor(session, "isIdle");
   const providerResults: Promise<unknown>[] = [];
-  if (agentState) {
-    agentState.isStreaming = true;
-    agentState.streamingMessage = undefined;
-  }
+  agentState.isStreaming = true;
+  agentState.streamingMessage = undefined;
 
   let activeAssistantMessage: any;
   let activeText = "";
@@ -626,12 +647,16 @@ async function executeDurableAgentPrompt(
         content: [],
         timestamp: Date.now(),
       };
-      if (agentState) {
-        agentState.streamingMessage = activeAssistantMessage;
-      }
+      agentState.streamingMessage = activeAssistantMessage;
       (session as any)._emit?.({ type: "message_start", message: activeAssistantMessage });
     }
     return activeAssistantMessage;
+  }
+
+  /** Forward the active streaming message as a message_update. */
+  function emitStreamingUpdate(event: any) {
+    agentState.streamingMessage = activeAssistantMessage;
+    (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
   }
 
   function handleStreamChunk(event: any) {
@@ -643,9 +668,7 @@ async function executeDurableAgentPrompt(
         content: [],
         timestamp: Date.now(),
       };
-      if (agentState) {
-        agentState.streamingMessage = activeAssistantMessage;
-      }
+      agentState.streamingMessage = activeAssistantMessage;
       activeText = "";
       (session as any)._emit?.({ type: "message_start", message: activeAssistantMessage });
     } else if (event.type === "thinking_start") {
@@ -653,7 +676,7 @@ async function executeDurableAgentPrompt(
       if (!activeAssistantMessage.content.some((p: any) => p.type === "thinking")) {
         activeAssistantMessage.content.push({ type: "thinking", thinking: "" });
       }
-      (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+      emitStreamingUpdate(event);
     } else if (event.type === "thinking_delta") {
       ensureActiveMessage();
       if (event.partial?.content) {
@@ -666,10 +689,7 @@ async function executeDurableAgentPrompt(
         }
         thinkingPart.thinking += event.delta ?? "";
       }
-      if (agentState) {
-        agentState.streamingMessage = activeAssistantMessage;
-      }
-      (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+      emitStreamingUpdate(event);
 
     } else if (event.type === "thinking_end") {
       if (activeAssistantMessage) {
@@ -677,17 +697,14 @@ async function executeDurableAgentPrompt(
         if (thinkingPart && typeof event.content === "string") {
           thinkingPart.thinking = event.content;
         }
-        if (agentState) {
-          agentState.streamingMessage = activeAssistantMessage;
-        }
-        (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+        emitStreamingUpdate(event);
       }
     } else if (event.type === "text_start") {
       ensureActiveMessage();
       if (!activeAssistantMessage.content.some((p: any) => p.type === "text")) {
         activeAssistantMessage.content.push({ type: "text", text: "" });
       }
-      (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+      emitStreamingUpdate(event);
     } else if (event.type === "text_delta") {
       ensureActiveMessage();
       activeText += event.delta ?? "";
@@ -701,10 +718,7 @@ async function executeDurableAgentPrompt(
         }
         textPart.text = activeText;
       }
-      if (agentState) {
-        agentState.streamingMessage = activeAssistantMessage;
-      }
-      (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+      emitStreamingUpdate(event);
 
     } else if (event.type === "text_end") {
       if (activeAssistantMessage) {
@@ -712,20 +726,14 @@ async function executeDurableAgentPrompt(
         if (textPart && typeof event.content === "string") {
           textPart.text = event.content;
         }
-        if (agentState) {
-          agentState.streamingMessage = activeAssistantMessage;
-        }
-        (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+        emitStreamingUpdate(event);
       }
     } else if (event.type === "toolcall_start" || event.type === "toolcall_delta" || event.type === "toolcall_end") {
       ensureActiveMessage();
       if (event.partial?.content) {
         activeAssistantMessage.content = [...event.partial.content];
       }
-      if (agentState) {
-        agentState.streamingMessage = activeAssistantMessage;
-      }
-      (session as any)._emit?.({ type: "message_update", message: activeAssistantMessage, assistantMessageEvent: event });
+      emitStreamingUpdate(event);
     } else if (event.type === "done" || event.type === "error") {
       if (activeAssistantMessage && event.message) {
         Object.assign(activeAssistantMessage, event.message);
@@ -734,9 +742,7 @@ async function executeDurableAgentPrompt(
       if (finalMsg && !session.messages.includes(finalMsg)) {
         session.messages.push(finalMsg);
       }
-      if (agentState) {
-        agentState.streamingMessage = undefined;
-      }
+      agentState.streamingMessage = undefined;
       if (finalMsg) {
         if (finalMsg.role === "assistant" && finalMsg.stopReason === "aborted") {
           lastAbortReason = finalMsg.errorMessage?.trim() || "run was aborted";
@@ -821,6 +827,32 @@ async function executeDurableAgentPrompt(
     }
     byProvider.set(m.provider, list);
   }
+  const providerStream = (method: "streamSimple" | "stream") => {
+    const registry = ctx.modelRegistry;
+    const runtime = (session as any)?._modelRuntime;
+    return (m: Model<any>, context: TranscriptContext, opts?: StreamOptions): AssistantMessageEventStream => {
+      const streamFn = method === "streamSimple"
+        ? registry?.streamSimple
+          ? (model: any, c: any, o: any) => registry.streamSimple!(model, c, o)
+          : runtime?.streamSimple
+            ? (model: any, c: any, o: any) => runtime.streamSimple(model, c, o)
+            : streamSimple
+        : registry?.stream
+          ? (model: any, c: any, o: any) => registry.stream!(model, c, o)
+          : runtime?.stream
+            ? (model: any, c: any, o: any) => runtime.stream(model, c, o)
+            : streamSimple;
+      try {
+        const res = streamFn(m, context, opts as any);
+        watchProviderResult(res);
+        return interceptEventStream(res);
+      } catch (err: unknown) {
+        lastStreamError = err instanceof Error ? err.message : String(err);
+        throw err;
+      }
+    };
+  };
+
   for (const [providerId, providerModels] of byProvider) {
     models.setProvider({
       id: providerId,
@@ -852,36 +884,8 @@ async function executeDurableAgentPrompt(
         },
       },
       getModels: () => providerModels,
-      streamSimple: (m, context, opts) => {
-        const streamFn = ctx.modelRegistry?.streamSimple
-          ? (model: any, c: any, o: any) => ctx.modelRegistry.streamSimple(model, c, o)
-          : (session as any)?._modelRuntime?.streamSimple
-            ? (model: any, c: any, o: any) => (session as any)._modelRuntime.streamSimple(model, c, o)
-            : streamSimple;
-        try {
-          const res = streamFn(m, context, opts as any);
-          watchProviderResult(res);
-          return interceptEventStream(res);
-        } catch (err: any) {
-          lastStreamError = err instanceof Error ? err.message : String(err);
-          throw err;
-        }
-      },
-      stream: (m, context, opts) => {
-        const streamFn = ctx.modelRegistry?.stream
-          ? (model: any, c: any, o: any) => ctx.modelRegistry.stream(model, c, o)
-          : (session as any)?._modelRuntime?.stream
-            ? (model: any, c: any, o: any) => (session as any)._modelRuntime.stream(model, c, o)
-            : streamSimple;
-        try {
-          const res = streamFn(m, context, opts as any);
-          watchProviderResult(res);
-          return interceptEventStream(res);
-        } catch (err: any) {
-          lastStreamError = err instanceof Error ? err.message : String(err);
-          throw err;
-        }
-      },
+      streamSimple: providerStream("streamSimple"),
+      stream: providerStream("stream"),
     });
   }
 
@@ -912,7 +916,6 @@ async function executeDurableAgentPrompt(
   let submissionFailure: string | undefined;
   let extensionAborted = false;
 
-  const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
   let abortPromise: Promise<void> | undefined;
   const abortDurable = () => {
     abortPromise ??= conversation?.abort(BACKGROUND_CONTEXT).catch(() => {});
@@ -1164,7 +1167,7 @@ async function executeDurableAgentPrompt(
       trimmed = responseText.trim();
 
 
-      // Check if pause gate was installed (e.g. agent paused mid-run)
+      // Give an installed pause gate its final turn boundary (see installPauseGate).
       const newMessages = messages.filter((message) => message.role !== "system");
       if ((session as any).agent?.finishTurn) {
         await (session as any).agent.finishTurn(
@@ -1225,44 +1228,44 @@ async function executeDurableAgentPrompt(
     };
   } finally {
     acceptingInput = false;
-    try {
-      try {
-        await run.settleControls();
-      } finally {
-        await Promise.all(admissions);
-      }
-    } finally {
-      session.agent.steer = originalSteer;
-      session.agent.followUp = originalFollowUp;
-      try {
+    await runCleanupSteps([
+      () => run.settleControls(),
+      async () => { await Promise.all(admissions); },
+      () => {
+        session.agent.steer = originalSteer;
+        session.agent.followUp = originalFollowUp;
+      },
+      async () => {
         if (options.signal?.aborted || run.aborted || extensionAborted) abortDurable();
         await abortPromise;
         await Promise.all(providerResults);
-      } finally {
+      },
+      () => {
         if (stateDescriptor) Object.defineProperty(session.agent, "state", stateDescriptor);
         else Reflect.deleteProperty(session.agent, "state");
         if (streamingDescriptor) Object.defineProperty(session, "isStreaming", streamingDescriptor);
         else Reflect.deleteProperty(session, "isStreaming");
         if (idleDescriptor) Object.defineProperty(session, "isIdle", idleDescriptor);
         else Reflect.deleteProperty(session, "isIdle");
+      },
+      // Retry only messages whose append failed, with an independent context.
+      () => drainCommitted(),
+      () => {
+        run.unsubscribe();
+        collector.unsubscribe();
+        options.signal?.removeEventListener("abort", abortListener);
+        setSessionAbortHandler(session, undefined);
+        agentState.isStreaming = false;
+        agentState.streamingMessage = undefined;
+      },
+      async () => {
         try {
-          // Retry only messages whose append failed, with an independent context.
-          await drainCommitted();
-        } finally {
-          run.unsubscribe();
-          collector.unsubscribe();
-          options.signal?.removeEventListener("abort", abortListener);
-          setSessionAbortHandler(session, undefined);
-          agentState.isStreaming = false;
-          agentState.streamingMessage = undefined;
-          try {
-            await harness.close(BACKGROUND_CONTEXT);
-          } catch {
-            // best-effort cleanup
-          }
+          await harness.close(BACKGROUND_CONTEXT);
+        } catch {
+          // best-effort cleanup
         }
-      }
-    }
+      },
+    ]);
   }
 }
 

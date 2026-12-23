@@ -29,7 +29,7 @@ import { resolveRenderers } from "./viewer-renderers.js";
 import type { ToolRenderers } from "./viewer-types.js";
 
 /** Cap on a single tool result or bash output before the viewer elides the rest. */
-const RESULT_MAX_CHARS = 16_000;
+export const RESULT_MAX_CHARS = 16_000;
 /** Detailed-log sizing: result preview lines, error preview lines, thinking preview lines. */
 const RESULT_PREVIEW_LINES = 4;
 const ERROR_PREVIEW_LINES = 10;
@@ -77,7 +77,7 @@ function humanCount(n: number): string {
   return `${value.toFixed(1).replace(/\.0$/, "")}${thousands ? "k" : "M"}`;
 }
 
-function truncationNote(elided: number): string {
+export function truncationNote(elided: number): string {
   return `... (truncated, ${humanCount(elided)} more character${elided === 1 ? "" : "s"})`;
 }
 
@@ -85,7 +85,7 @@ function truncationNote(elided: number): string {
  * Cap `text` at `RESULT_MAX_CHARS`, reporting the elision separately rather than
  * appending it.
  */
-function capResult(text: string): { text: string; elided: number } {
+export function capResult(text: string): { text: string; elided: number } {
   if (text.length <= RESULT_MAX_CHARS) return { text, elided: 0 };
   return {
     text: text.slice(0, RESULT_MAX_CHARS),
@@ -112,7 +112,8 @@ export interface MarkdownCacheEntry {
  * dies with the viewer.
  */
 export interface CompactRenderState {
-  markdown: WeakMap<object, MarkdownCacheEntry>;
+  /** Per-message map of content-run key → Markdown component, so alternating text/thinking runs keep their parsers. */
+  markdown: WeakMap<object, Map<string, MarkdownCacheEntry>>;
   callComponents: WeakMap<object, { component: unknown }>;
   resultComponents: WeakMap<object, { component: unknown }>;
   toolExecState: Map<string, Record<string, unknown>>;
@@ -149,13 +150,19 @@ function wrapRawLines(text: string, width: number, dim: boolean, theme: Theme): 
 
 function renderMarkdownLines(
   msg: object,
+  runKey: string,
   text: string,
   width: number,
-  markdown: WeakMap<object, MarkdownCacheEntry>,
+  markdown: WeakMap<object, Map<string, MarkdownCacheEntry>>,
   markdownTheme: MarkdownTheme,
   theme: Theme,
 ): readonly string[] {
-  let entry = markdown.get(msg);
+  let runs = markdown.get(msg);
+  if (!runs) {
+    runs = new Map();
+    markdown.set(msg, runs);
+  }
+  let entry = runs.get(runKey);
   if (!entry) {
     entry = {
       md: new Markdown(
@@ -168,7 +175,7 @@ function renderMarkdownLines(
       ),
       text,
     };
-    markdown.set(msg, entry);
+    runs.set(runKey, entry);
   } else if (entry.text !== text) {
     const shouldRetry = !text.startsWith(entry.text);
     entry.md.setText(text);
@@ -443,12 +450,14 @@ export function buildCompactTranscript(width: number, ctx: CompactTranscriptCont
         lines.push(truncateToWidth(th.fg("dim", "  ✻ thinking…"), width));
       }
       let textRun: string[] = [];
+      let runKey = 0;
       const flushText = () => {
         if (textRun.length === 0) return;
         const text = textRun.join("\n").trim();
         textRun = [];
+        const key = String(runKey++);
         if (text) {
-          lines.push(...renderMarkdownLines(msg, text, width, state.markdown, markdownTheme, th));
+          lines.push(...renderMarkdownLines(msg, key, text, width, state.markdown, markdownTheme, th));
         }
       };
       for (const c of msg.content) {

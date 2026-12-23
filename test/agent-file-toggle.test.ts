@@ -374,7 +374,7 @@ describe("findAgentFile", () => {
     it("still honours a source path for every non-package source", () => {
       write(join(tmpDir, ".pi", "agents"), "reviewer");
       const sourcePath = join(tmpDir, ".pi", "agents", "reviewer.md");
-      for (const source of ["project", "global", "default", undefined] as const) {
+      for (const source of ["project", "global", undefined] as const) {
         expect(locateAgentFile("code-reviewer", sourcePath, tmpDir, source))
           .toEqual({ path: sourcePath, location: "project" });
       }
@@ -461,5 +461,47 @@ describe("cache_retention in the serialized file", () => {
       cacheRetention: "long",
     } as never);
     expect(text).toContain("cache_retention: long");
+  });
+});
+
+describe("eject keeps the values that differ from the default", () => {
+  // The loader keeps an explicit `false`/`0`/`true` for these, and the invocation
+  // config treats the agent-level value as a veto over the caller's parameter.
+  // Dropping the inverse on eject silently handed the copy to the caller's or
+  // the setting's choice on the next load.
+  const cases = [
+    { field: "inheritContext", value: false, line: "inherit_context: false" },
+    { field: "isolated", value: false, line: "isolated: false" },
+    { field: "outputTranscript", value: true, line: "output_transcript: true" },
+    { field: "maxTurns", value: 0, line: "max_turns: 0" },
+  ] as const;
+
+  for (const { field, value, line } of cases) {
+    it(`writes ${line}`, () => {
+      const text = serializeAgentFile({
+        name: "inverse",
+        description: "Inverse agent",
+        builtinToolNames: ["read"],
+        systemPrompt: "Go.",
+        promptMode: "replace",
+        [field]: value,
+      } as never);
+      expect(text).toContain(line);
+      // And the loader reads that value back, not the default.
+      const fm = parseAgentFrontmatter<Record<string, unknown>>(text).frontmatter;
+      const key = line.slice(0, line.indexOf(":"));
+      expect(fm[key]).toBe(value);
+    });
+  }
+
+  it("still omits the fields an agent never set", () => {
+    const text = serializeAgentFile({
+      name: "plain",
+      description: "Plain agent",
+      builtinToolNames: ["read"],
+      systemPrompt: "Go.",
+      promptMode: "replace",
+    } as never);
+    expect(text).not.toMatch(/inherit_context|isolated|output_transcript|max_turns/);
   });
 });

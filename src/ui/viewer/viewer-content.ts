@@ -29,6 +29,7 @@ import { extractText } from "../../context.js";
 import type { AgentRecord } from "../../types.js";
 import type { AgentActivity, Theme } from "../agent-widget.js";
 import { describeActivity } from "../agent-widget.js";
+import { capResult, truncationNote } from "./viewer-compact.js";
 import { resolveRenderers } from "./viewer-renderers.js";
 import { type ToolRenderers } from "./viewer-types.js";
 
@@ -75,6 +76,8 @@ export interface TranscriptContext {
   /** Called when a tool renderer invalidates its component — the viewer's line cache must rebuild. */
   invalidate: () => void;
   assistantComponents: WeakMap<object, AssistantMessageComponent>;
+  userComponents: WeakMap<object, UserMessageComponent>;
+  bashComponents: WeakMap<object, BashExecutionComponent>;
   toolComponents: WeakMap<object, ToolExecutionComponent>;
   toolFeeds: WeakMap<object, ToolFeed>;
 }
@@ -129,7 +132,12 @@ export function buildTranscript(ctx: TranscriptContext): TranscriptBuild {
       if (!text.trim()) continue;
       const entry = new Container();
       entry.addChild(new Text(th.fg("accent", "[User]"), 0, 0));
-      entry.addChild(new UserMessageComponent(text.trim(), ctx.markdownTheme, 0));
+      let userComp = ctx.userComponents.get(msg);
+      if (!userComp) {
+        userComp = new UserMessageComponent(text.trim(), ctx.markdownTheme, 0);
+        ctx.userComponents.set(msg, userComp);
+      }
+      entry.addChild(userComp);
       container.addChild(entry);
     } else if (msg.role === "assistant") {
       const assistant = assistantComponent(ctx, msg, msg === streamingRef);
@@ -155,17 +163,23 @@ export function buildTranscript(ctx: TranscriptContext): TranscriptBuild {
     } else if (msg.role === "toolResult") {
       // Orphan: a result whose call is not in the transcript (pre-compaction).
       // Plain text, like pi's own result fallback — a result is arbitrary bytes.
-      const text = extractText(msg.content).trim();
-      if (!text) continue;
+      const raw = extractText(msg.content).trim();
+      if (!raw) continue;
+      const { text, elided } = capResult(raw);
       const entry = new Container();
       entry.addChild(new Text(th.fg("dim", "[Result]"), 0, 0));
       for (const line of text.split("\n")) entry.addChild(new Text(th.fg("dim", line), 0, 0));
+      if (elided > 0) entry.addChild(new Text(th.fg("dim", truncationNote(elided)), 0, 0));
       container.addChild(entry);
     } else if ((msg as any).role === "bashExecution") {
       const bash = msg as any;
-      const comp = new BashExecutionComponent(bash.command ?? "", ctx.tui, bash.excludeFromContext === true, 0);
-      if (bash.output) comp.appendOutput(bash.output);
-      comp.setComplete(bash.exitCode, false);
+      let comp = ctx.bashComponents.get(msg);
+      if (!comp) {
+        comp = new BashExecutionComponent(bash.command ?? "", ctx.tui, bash.excludeFromContext === true, 0);
+        if (bash.output) comp.appendOutput(bash.output);
+        comp.setComplete(bash.exitCode, false);
+        ctx.bashComponents.set(msg, comp);
+      }
       if (ctx.expanded) comp.setExpanded(true);
       container.addChild(comp);
       bashComponents.push(comp);

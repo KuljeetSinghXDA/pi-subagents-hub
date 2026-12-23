@@ -209,7 +209,7 @@ The finished script ships as [`examples/workflows/fan-out-audit.js`](../examples
 
 Occasionally you will want to write or heavily edit one. The rules are short.
 
-**`meta` must be a pure literal** — no variables, function calls, spreads, or template interpolation. It is read *before* the script runs, which is what lets the phases appear on screen from the first frame instead of materializing one at a time as agents happen to start. `name` and `description` are required; `phases` and `whenToUse` are optional.
+**`meta` must be a pure literal** — no variables, function calls, spreads, or template interpolation. It is read *before* the script runs, which is what lets the phases appear on screen from the first frame instead of materializing one at a time as agents happen to start. `name` and `description` are required; `phases` is optional. (`whenToUse` and a phase's `detail`/`model` are accepted for compatibility and ignored: nothing displays or enforces them.)
 
 ```js
 export const meta = {

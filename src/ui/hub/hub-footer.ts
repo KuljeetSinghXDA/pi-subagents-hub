@@ -12,14 +12,13 @@ import {
   R_RUN_KEYS,
   TD_ACTIONS,
   TD_DROPPED_HINT,
-  TD_REPLACED_ACTION,
 } from "./hub-types.js";
 
 export interface PageFooterInput {
   page: HubPage;
   width: number;
   runRowSelected: boolean;
-  viewerBand: { text: string; expanded: boolean; stopArmed: boolean } | undefined;
+  viewerBand: { text: string; expanded: boolean } | undefined;
   transcriptPage: boolean;
   currentRun: FleetWorkflow | undefined;
   hasWorkflowControls: boolean;
@@ -53,9 +52,7 @@ export function buildPageFooter(input: PageFooterInput): string {
 
   const keys = page === "R" && runRowSelected ? R_RUN_KEYS : PAGE_KEYS[page];
   const expanded = transcriptPage && (viewerBand?.expanded ?? false);
-  let actions = expanded
-    ? [...keys.actions.filter(action => action !== TD_REPLACED_ACTION), ...TD_ACTIONS]
-    : [...keys.actions];
+  let actions = expanded ? [...keys.actions, ...TD_ACTIONS] : [...keys.actions];
 
   if (page === "W" && currentRun && hasWorkflowControls) {
     if (currentRun.status === "paused") actions.push("p resume run");
@@ -79,7 +76,7 @@ export function buildPageFooter(input: PageFooterInput): string {
       return hint;
     });
   }
-  const armed = stopArmed || (viewerBand?.stopArmed ?? false);
+  const armed = stopArmed;
 
   const left: FooterHint[] = [];
   if (readout) left.push({ text: readout, group: "readout" });

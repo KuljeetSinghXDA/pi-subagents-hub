@@ -206,14 +206,6 @@ let realmObjectPrototype = null;
 let realmParse = null;
 
 /**
- * The top-level script's scope.
- *
- * Module-scope because a nested \`workflow()\` needs the realm-native function
- * compiler that \`main()\` builds, and because the compiled child function is
- * cached per body — see {@link workflowIn}.
- */
-let rootScope = null;
-/**
  * The vm context every script runs in.
  *
  * Held so a nested \`workflow()\` can compile its child there. Compiled from
@@ -365,9 +357,6 @@ const AGENT_OPTIONS = [
   "schema",
 ];
 
-/** Claude Code options this runtime does not have, and why. */
-const UNSUPPORTED_AGENT_OPTIONS = {};
-
 /* ------------------------------------------------------------------ *
  * Script globals
  * ------------------------------------------------------------------ */
@@ -492,11 +481,8 @@ async function agentIn(scope, prompt, opts) {
 
   for (const key of Object.keys(options)) {
     if (AGENT_OPTIONS.indexOf(key) !== -1) continue;
-    const why = UNSUPPORTED_AGENT_OPTIONS[key];
     throw new Error(
-      why !== undefined
-        ? "agent() opts." + key + " is not supported here: " + why
-        : "agent() opts." + key + " is not a recognised option. Supported: " + AGENT_OPTIONS.join(", ") + "."
+      "agent() opts." + key + " is not a recognised option. Supported: " + AGENT_OPTIONS.join(", ") + "."
     );
   }
 
@@ -805,7 +791,7 @@ function makeBudget() {
  * ------------------------------------------------------------------ */
 
 async function main() {
-  rootScope = makeScope(undefined, 0);
+  const rootScope = makeScope(undefined, 0);
   const sandbox = {
     agent: rootScope.agent,
     parallel: parallel,

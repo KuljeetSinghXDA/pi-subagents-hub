@@ -4,13 +4,10 @@ import {
   getAgentConfig,
   getAvailableTypes,
   getConfig,
-  getDefaultAgentNames,
   getMemoryToolNames,
   getReadOnlyMemoryToolNames,
   getToolNamesForType,
-  getUserAgentNames,
   isDefaultsDisabled,
-  isValidType,
   NO_FALLBACK,
   registerAgents,
   resolveEnabledTypeIn,
@@ -46,26 +43,20 @@ describe("agent type registry", () => {
 
   describe("default agents", () => {
     it("recognizes all default agent types", () => {
-      expect(isValidType("general-purpose")).toBe(true);
-      expect(isValidType("Explore")).toBe(true);
-      expect(isValidType("Plan")).toBe(true);
+      const types = getAvailableTypes();
+      expect(types).toContain("general-purpose");
+      expect(types).toContain("Explore");
+      expect(types).toContain("Plan");
     });
 
     it("does not include removed agents", () => {
-      expect(isValidType("statusline-setup")).toBe(false);
-      expect(isValidType("claude-code-guide")).toBe(false);
+      expect(resolveType("statusline-setup")).toBeUndefined();
+      expect(resolveType("claude-code-guide")).toBeUndefined();
     });
 
     it("rejects unknown types", () => {
-      expect(isValidType("nonexistent")).toBe(false);
-      expect(isValidType("")).toBe(false);
-    });
-
-    it("case-insensitive lookup works for isValidType", () => {
-      expect(isValidType("explore")).toBe(true);
-      expect(isValidType("EXPLORE")).toBe(true);
-      expect(isValidType("General-Purpose")).toBe(true);
-      expect(isValidType("plan")).toBe(true);
+      expect(resolveType("nonexistent")).toBeUndefined();
+      expect(resolveType("")).toBeUndefined();
     });
 
     it("case-insensitive lookup works for getAgentConfig", () => {
@@ -77,7 +68,10 @@ describe("agent type registry", () => {
     it("resolveType returns canonical key or undefined", () => {
       expect(resolveType("Explore")).toBe("Explore");
       expect(resolveType("explore")).toBe("Explore");
+      expect(resolveType("EXPLORE")).toBe("Explore");
       expect(resolveType("GENERAL-PURPOSE")).toBe("general-purpose");
+      expect(resolveType("General-Purpose")).toBe("general-purpose");
+      expect(resolveType("plan")).toBe("Plan");
       expect(resolveType("nonexistent")).toBeUndefined();
     });
 
@@ -112,8 +106,9 @@ describe("agent type registry", () => {
     });
 
     it("default agents are marked isDefault", () => {
-      const cfg = getAgentConfig("general-purpose");
-      expect(cfg?.isDefault).toBe(true);
+      for (const name of ["general-purpose", "Explore", "Plan"]) {
+        expect(getAgentConfig(name)?.isDefault).toBe(true);
+      }
     });
 
     // Regression guard for #37 — default agents must not bake in callsite-strategy fields.
@@ -126,13 +121,6 @@ describe("agent type registry", () => {
         expect(cfg?.inheritContext, `${name}.inheritContext`).toBeUndefined();
         expect(cfg?.isolated, `${name}.isolated`).toBeUndefined();
       }
-    });
-
-    it("getDefaultAgentNames returns default agent names", () => {
-      const names = getDefaultAgentNames();
-      expect(names).toContain("general-purpose");
-      expect(names).toContain("Explore");
-      expect(names).toContain("Plan");
     });
 
     it("BUILTIN_TOOL_NAMES includes all built-in tools", () => {
@@ -163,9 +151,9 @@ describe("agent type registry", () => {
       registerAgents(new Map());
 
       expect(getAvailableTypes()).toEqual([]);
-      expect(isValidType("general-purpose")).toBe(false);
-      expect(isValidType("Explore")).toBe(false);
-      expect(isValidType("Plan")).toBe(false);
+      expect(resolveType("general-purpose")).toBeUndefined();
+      expect(resolveType("Explore")).toBeUndefined();
+      expect(resolveType("Plan")).toBeUndefined();
     });
 
     it("user agents are unaffected when defaults are disabled", () => {
@@ -173,20 +161,20 @@ describe("agent type registry", () => {
       registerAgents(new Map([["auditor", makeAgentConfig({ name: "auditor" })]]));
 
       expect(getAvailableTypes()).toEqual(["auditor"]);
-      expect(isValidType("auditor")).toBe(true);
-      expect(getDefaultAgentNames()).toEqual([]);
+      expect(resolveType("auditor")).toBe("auditor");
+      expect(resolveType("general-purpose")).toBeUndefined();
     });
 
     it("re-enabling restores defaults on next registerAgents", () => {
       setDefaultsDisabled(true);
       registerAgents(new Map());
-      expect(isValidType("general-purpose")).toBe(false);
+      expect(resolveType("general-purpose")).toBeUndefined();
 
       setDefaultsDisabled(false);
       registerAgents(new Map());
-      expect(isValidType("general-purpose")).toBe(true);
-      expect(isValidType("Explore")).toBe(true);
-      expect(isValidType("Plan")).toBe(true);
+      expect(resolveType("general-purpose")).toBe("general-purpose");
+      expect(resolveType("Explore")).toBe("Explore");
+      expect(resolveType("Plan")).toBe("Plan");
     });
 
     it("getConfig falls back to the hardcoded config when defaults are disabled and no user agents exist", () => {
@@ -205,7 +193,7 @@ describe("agent type registry", () => {
       const agents = new Map([["auditor", makeAgentConfig({ name: "auditor", description: "Auditor" })]]);
       registerAgents(agents);
 
-      expect(isValidType("auditor")).toBe(true);
+      expect(resolveType("auditor")).toBe("auditor");
       expect(getAgentConfig("auditor")?.description).toBe("Auditor");
     });
 
@@ -226,7 +214,7 @@ describe("agent type registry", () => {
       ]);
       registerAgents(agents);
 
-      const names = getUserAgentNames();
+      const names = getAvailableTypes().filter(name => getAgentConfig(name)?.isDefault !== true);
       expect(names).toEqual(["auditor", "reviewer"]);
       expect(names).not.toContain("general-purpose");
     });
@@ -293,11 +281,11 @@ describe("agent type registry", () => {
     it("clearing user agents works (defaults remain)", () => {
       const agents = new Map([["auditor", makeAgentConfig({ name: "auditor" })]]);
       registerAgents(agents);
-      expect(isValidType("auditor")).toBe(true);
+      expect(resolveType("auditor")).toBe("auditor");
 
       registerAgents(new Map());
-      expect(isValidType("auditor")).toBe(false);
-      expect(isValidType("general-purpose")).toBe(true);
+      expect(resolveType("auditor")).toBeUndefined();
+      expect(resolveType("general-purpose")).toBe("general-purpose");
     });
 
     it("user agent overrides default with same name", () => {
@@ -335,7 +323,7 @@ describe("agent type registry", () => {
       })]]);
       registerAgents(agents);
 
-      expect(isValidType("Plan")).toBe(false);
+      expect(getAgentConfig("Plan")?.enabled).toBe(false);
       expect(getAvailableTypes()).not.toContain("Plan");
     });
 
@@ -346,7 +334,7 @@ describe("agent type registry", () => {
       })]]);
       registerAgents(agents);
 
-      expect(isValidType("general-purpose")).toBe(false);
+      expect(getAgentConfig("general-purpose")?.enabled).toBe(false);
       // getConfig fallback should still return something reasonable
       const config = getConfig("general-purpose");
       expect(config.displayName).toBe("Agent");

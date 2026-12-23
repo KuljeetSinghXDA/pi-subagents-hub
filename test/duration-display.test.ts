@@ -17,8 +17,7 @@ import { runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
 import type { AgentRecord } from "../src/types.js";
-import { AgentWidget } from "../src/ui/agent-widget.js";
-import { ConversationViewer } from "../src/ui/conversation-viewer.js";
+import { agentHeaderLines } from "../src/ui/hub/hub-headers.js";
 import { ctx, flush, type Hermetic, hermeticDir, makePi, textOf } from "./helpers/boot-extension.js";
 
 const RAN_MS = 763_000; // 12m 43s
@@ -108,53 +107,28 @@ describe("screens a person reads", () => {
     expect(out).not.toMatch(/· 0s/);
   });
 
-  describe("the agent widget", () => {
-    function render(record: Record<string, unknown>): string {
-      const widget = new AgentWidget({ listAgents: () => [record] } as any, new Map(), () => false);
-      return widget.renderWidget({ terminal: { columns: 200 }, requestRender: () => {} }, theme).join("\n");
-    }
-
-    const base = {
-      id: "a1", type: "general-purpose", description: "long job", toolUses: 1,
-      lifetimeUsage: { input: 1000, output: 200, cacheRead: 0, cacheWrite: 0 }, compactionCount: 0,
-    };
-
-    it("finished line", () => {
-      const now = Date.now();
-      const out = render({ ...base, status: "completed", startedAt: now - RAN_MS, completedAt: now });
-
-      expect(out).toContain("12m 43s");
-      expect(out).not.toContain("763.0s");
-    });
-
-    it("running line", () => {
-      const out = render({ ...base, status: "running", startedAt: Date.now() - RAN_LONG_MS });
-
-      expect(out).toContain("3h 37m 17s");
-      expect(out).not.toContain("13037.0s");
-    });
-  });
-
-  describe("the conversation viewer header", () => {
+  describe("the hub's agent header", () => {
     function header(overrides: Partial<AgentRecord>): string {
       const record = {
         id: "a1", type: "general-purpose", description: "long job", toolUses: 1, ...overrides,
       } as AgentRecord;
-      const session = {
-        messages: [], subscribe: vi.fn(() => vi.fn()), dispose: vi.fn(),
-        getSessionStats: () => ({ tokens: { input: 0, output: 0, cacheWrite: 0 } }),
-      } as any;
-      const viewer = new ConversationViewer(
-        { terminal: { rows: 30, columns: 200 }, requestRender: vi.fn() } as any,
-        session, record, undefined, theme, vi.fn(),
-      );
-      return viewer.render(200).find(l => l.includes("long job")) ?? "";
+      return agentHeaderLines({ record, activity: undefined, width: 200, th: theme })
+        .flat()
+        .map(segment => segment.text)
+        .join("");
     }
 
     it("running, with the running mark the icon alone would not spell out", () => {
       const out = header({ status: "running", startedAt: Date.now() - RAN_MS });
 
       expect(out).toContain("12m 43s (running)");
+    });
+
+    it("running for hours", () => {
+      const out = header({ status: "running", startedAt: Date.now() - RAN_LONG_MS });
+
+      expect(out).toContain("3h 37m 17s");
+      expect(out).not.toContain("13037.0s");
     });
 
     it("finished", () => {

@@ -1,4 +1,4 @@
-import { mkdirSync, mkdtempSync, realpathSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, realpathSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
@@ -736,6 +736,25 @@ Agent prompt.`);
     }
   });
 
+  it("memoizes a parsed config by mtime and size, and reparses when metadata changes", () => {
+    writeAgent("cached", "---\ndescription: First\n---\n\nBody.");
+    const path = join(tmpDir, ".pi", "agents", "cached.md");
+    const fixed = new Date("2025-01-01T00:00:00.000Z");
+    utimesSync(path, fixed, fixed);
+    expect(loadCustomAgents(tmpDir).get("cached")?.description).toBe("First");
+
+    // Same length and pinned mtime: the cache signature still matches, so the
+    // memoized config stands even though the bytes changed.
+    writeFileSync(path, "---\ndescription: Other\n---\n\nBody.");
+    utimesSync(path, fixed, fixed);
+    expect(loadCustomAgents(tmpDir).get("cached")?.description).toBe("First");
+
+    // A newer mtime invalidates the entry.
+    const later = new Date("2025-01-02T00:00:00.000Z");
+    utimesSync(path, later, later);
+    expect(loadCustomAgents(tmpDir).get("cached")?.description).toBe("Other");
+  });
+
   it("lets a later file win a declared-name clash, as a filename clash always did", () => {
     // Filenames were unique per directory by construction; declared names are
     // not, so two files in one directory can now claim the same type.
@@ -1388,6 +1407,23 @@ describe("package-provided agents", () => {
     expect(agent?.description).toBe("From a package");
     expect(agent?.source).toBe("package");
     expect(agent?.sourcePath).toBe(join(pkgDir, "researcher.md"));
+  });
+
+  it("memoizes a package file by mtime and size, and reparses when size changes", () => {
+    const path = writePackageAgent("cached", "---\nname: cached\ndescription: First\n---\nBody.");
+    const fixed = new Date("2025-01-01T00:00:00.000Z");
+    utimesSync(path, fixed, fixed);
+    expect(load().get("cached")?.description).toBe("First");
+
+    // Same size and mtime: the memoized config is served.
+    writeFileSync(path, "---\nname: cached\ndescription: Other\n---\nBody.");
+    utimesSync(path, fixed, fixed);
+    expect(load().get("cached")?.description).toBe("First");
+
+    // Same mtime but a different size still invalidates the entry.
+    writeFileSync(path, "---\nname: cached\ndescription: Much longer body here\n---\nBody.");
+    utimesSync(path, fixed, fixed);
+    expect(load().get("cached")?.description).toBe("Much longer body here");
   });
 
   it("registers an individually declared package file", () => {

@@ -21,13 +21,24 @@ import {
   shouldWaitForRecord,
 } from "./subagent-tool-core.js";
 
-export interface InspectToolsDeps {
+/** What `get_subagent_result` needs; each tool declares only the deps it reads. */
+export interface GetResultToolDeps {
   resolveAgentRef: (ref: string) => AgentRecord | undefined;
   /** `@handle` resolution including tombstones, for the saved-record fallback. */
   resolveMention: (name: string) => MentionResolution | undefined;
   isShowCostEnabled: () => boolean;
   outbox: CompletionOutbox;
+}
+
+export interface SteerToolDeps {
+  resolveAgentRef: (ref: string) => AgentRecord | undefined;
+  isShowCostEnabled: () => boolean;
   pi: ExtensionAPI;
+  workflowTasks: ReadonlyMap<string, WorkflowTask>;
+}
+
+export interface AnswerToolDeps {
+  resolveAgentRef: (ref: string) => AgentRecord | undefined;
 }
 
 export function withUsageReporting<T extends { execute: (...args: any[]) => any }>(
@@ -70,7 +81,7 @@ function savedRecordDetails(saved: AgentRecordEntryData): Record<string, unknown
   };
 }
 
-export function createGetResultTool(deps: InspectToolsDeps) {
+export function createGetResultTool(deps: GetResultToolDeps) {
   const { resolveAgentRef, resolveMention, isShowCostEnabled, outbox } = deps;
 
   return defineTool({
@@ -197,7 +208,7 @@ export function createGetResultTool(deps: InspectToolsDeps) {
   });
 }
 
-export function createSteerTool(deps: InspectToolsDeps & { workflowTasks: ReadonlyMap<string, WorkflowTask> }) {
+export function createSteerTool(deps: SteerToolDeps) {
   const { resolveAgentRef, isShowCostEnabled, pi, workflowTasks } = deps;
 
   return defineTool({
@@ -281,7 +292,7 @@ export function createSteerTool(deps: InspectToolsDeps & { workflowTasks: Readon
   });
 }
 
-export function createAnswerTool(deps: InspectToolsDeps) {
+export function createAnswerTool(deps: AnswerToolDeps) {
   const { resolveAgentRef } = deps;
 
   return defineTool({

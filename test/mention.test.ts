@@ -9,7 +9,7 @@
  * file path, a bare handle, a mention mid-sentence.
  */
 import { describe, expect, it } from "vitest";
-import { agentMentionReminder, assignHandle, describeMention, handleBase, isReservedHandle, MENTION_TRIGGER, parseMention, resolveHandleToType, stripAgentPrefix } from "../src/mention.js";
+import { agentMentionReminder, assignHandle, describeMention, handleBase, isReservedHandle, MENTION_TRIGGER, parseMention, resolveHandleToType, resolveMentionTarget, stripAgentPrefix } from "../src/mention.js";
 
 describe("handleBase", () => {
   it("lowercases so the handle matches how it is typed", () => {
@@ -198,5 +198,32 @@ describe("agentMentionReminder", () => {
 
   it("names the agent it was given", () => {
     expect(agentMentionReminder("Plan")).toContain('invoke the agent "Plan"');
+  });
+});
+
+describe("resolveMentionTarget", () => {
+  // The one lookup the prompt hook, `/agents <verb> @handle` and the tools
+  // share. Before it existed the tools skipped the `@agent-<name>` alias the
+  // other two accepted, so a handle could work at the prompt and fail in a call.
+  const record = { id: "r1" } as never;
+  const registry = new Map<string, unknown>([
+    ["explore", { kind: "live", record }],
+    ["agent-foo", { kind: "live", record: { id: "genuine" } as never }],
+    ["bar", { kind: "live", record: { id: "by-alias" } as never }],
+  ]);
+  const manager = { resolveMention: (name: string) => registry.get(name) as never };
+
+  it("strips a leading @ and whitespace", () => {
+    expect(resolveMentionTarget(manager, "@explore")).toMatchObject({ kind: "live", record: { id: "r1" } });
+    expect(resolveMentionTarget(manager, " explore ")).toMatchObject({ record: { id: "r1" } });
+  });
+
+  it("falls back to the agent-<name> alias only when the handle as written finds nothing", () => {
+    expect(resolveMentionTarget(manager, "agent-foo")).toMatchObject({ record: { id: "genuine" } });
+    expect(resolveMentionTarget(manager, "agent-bar")).toMatchObject({ record: { id: "by-alias" } });
+  });
+
+  it("returns undefined for an unknown handle", () => {
+    expect(resolveMentionTarget(manager, "@nope")).toBeUndefined();
   });
 });

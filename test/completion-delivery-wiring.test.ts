@@ -33,6 +33,10 @@ let booted: BootedPi | undefined;
 let hermetic: Hermetic | undefined;
 
 afterEach(async () => {
+  // Teardown under real timers: `manager.dispose` bounds its wait for unsettled
+  // runs with a timer, and a frozen clock would hang the hook on a fake run
+  // this file never settles.
+  vi.useRealTimers();
   await booted?.lifecycle.get("session_shutdown")?.();
   delete (globalThis as any)[MANAGER_KEY];
   booted = undefined;
@@ -41,7 +45,6 @@ afterEach(async () => {
   vi.mocked(runAgent).mockReset();
   vi.mocked(resumeAgent).mockReset();
   vi.mocked(createWorktree).mockReset();
-  vi.useRealTimers();
 });
 
 /** Boot the extension with a parent whose run state the test controls. */
@@ -146,7 +149,11 @@ describe("completion delivery to a running parent", () => {
     runs.settle("alpha");
     await vi.advanceTimersByTimeAsync(0);
 
+    // Shutdown under real timers (dispose bounds its wait with a timer), then
+    // back to the fake clock to prove nothing fires afterwards.
+    vi.useRealTimers();
     await b.lifecycle.get("session_shutdown")();
+    vi.useFakeTimers();
     await vi.advanceTimersByTimeAsync(1_000);
 
     expect(b.pi.sendMessage).not.toHaveBeenCalled();

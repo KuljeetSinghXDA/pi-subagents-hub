@@ -16,13 +16,12 @@ import type {
   ExtensionContext,
   ToolExposure,
 } from "@earendil-works/pi-coding-agent";
-import type { ScrollViewScrollbar } from "@earendil-works/pi-tui";
 import { isTopLevelAgent } from "./agent-manager.js";
+import { NOTIFICATION_MESSAGE_TYPE } from "./agent-record-entry.js";
 import {
-  getDefaultMaxTurns,
   getHeadlessWaitMinutes,
-  normalizeMaxTurns,
   resolveEffectiveMaxTurns,
+  resolveMaxTurns,
   SUBAGENT_TOOL_NAMES,
   setDefaultMaxTurns,
   setGraceTurns,
@@ -40,8 +39,6 @@ import {
   planAgentToolSurface,
 } from "./agent-tool-switch.js";
 import {
-  formatToolsSuffix,
-  getAgentConfig,
   getToolDescriptionMode,
   registerAgents,
   resolveSpawnType,
@@ -83,18 +80,15 @@ import {
 } from "./entry/mentions-hook.js";
 import {
   createActivityTracker,
-  FOREIGN_WORKFLOW_TOOL_NAMES,
   registerSubagentRenderers,
-  renderRunningAgentStatus,
-  WORKFLOW_ENTRY_TYPE,
   WORKFLOW_FILE_FLAG,
-  type WorkflowEntryData,
-  workflowEntryData,
 } from "./entry/renderers.js";
 import {
   createHandoffWatcher,
   registerSessionLifecycle,
+  startScheduler,
 } from "./entry/session-lifecycle.js";
+import { resolveMentionTarget } from "./mention.js";
 import { resolveModel } from "./model-resolver.js";
 import { setScopeModelsEnabled } from "./model-scope.js";
 import {
@@ -161,17 +155,6 @@ import {
   setWorktreeTimeoutSeconds,
 } from "./worktree.js";
 
-export {
-  createActivityTracker,
-  FOREIGN_WORKFLOW_TOOL_NAMES,
-  formatToolsSuffix,
-  renderRunningAgentStatus,
-  WORKFLOW_ENTRY_TYPE,
-  WORKFLOW_FILE_FLAG,
-  type WorkflowEntryData,
-  workflowEntryData,
-};
-
 export default function (pi: ExtensionAPI) {
   if (inChildSessionContext()) return;
 
@@ -235,7 +218,7 @@ export default function (pi: ExtensionAPI) {
 
   const outbox = new CompletionOutbox(
     (message) => park.holdWhileParked(() => pi.sendMessage<NotificationDetails>({
-      customType: "subagent-notification",
+      customType: NOTIFICATION_MESSAGE_TYPE,
       content: message.content,
       display: true,
       details: message.details,
@@ -318,8 +301,9 @@ export default function (pi: ExtensionAPI) {
   const resolveAgentRef = (ref: string): AgentRecord | undefined => {
     const byId = manager.getRecord(ref);
     if (byId) return byId;
-    const clean = ref.replace(/^@/, "");
-    const resolved = manager.resolveMention(clean);
+    // The same lookup the prompt hook and `/agents` use, `@agent-<name>` alias
+    // included, so a handle that works in one works in the tools too.
+    const resolved = resolveMentionTarget(manager, ref);
     return resolved?.kind === "live" ? resolved.record : undefined;
   };
 
@@ -352,21 +336,15 @@ export default function (pi: ExtensionAPI) {
   function getViewerStyle(): ViewerStyle { return viewerStyle; }
   function setViewerStyle(s: ViewerStyle): void { viewerStyle = s; fleet.update(); }
 
-  widget = new AgentWidget(manager, agentActivity, isShowCostEnabled, isShowModelEnabled, getUIStyle);
+  widget = new AgentWidget(manager, getUIStyle);
 
   const foregroundHandoffs = new Map<string, () => void>();
   const handoff = createHandoffWatcher(pi, manager, foregroundHandoffs, widget, () => fleet);
-
-  function getFullscreenScrollbar(): ScrollViewScrollbar {
-    const mode = pi.getSettings().fullscreenScrollbar;
-    return mode === "always" || mode === "hidden" ? mode : "auto";
-  }
 
   fleet = new FleetList(
     manager,
     agentActivity,
     isShowCostEnabled,
-    getFullscreenScrollbar,
     handoff.backgroundActionFor,
     getUIStyle,
     getViewerStyle,
@@ -439,7 +417,7 @@ export default function (pi: ExtensionAPI) {
   }
 
   function resumeTurnLimit(record: AgentRecord, explicit?: number): number | undefined {
-    return normalizeMaxTurns(getAgentConfig(record.type)?.maxTurns ?? explicit ?? record.invocation?.maxTurns ?? getDefaultMaxTurns());
+    return resolveMaxTurns(record.type, { explicit, spawned: record.invocation?.maxTurns, resume: true });
   }
 
   // The `agentToolExposure` setting (#235). A session's own `/agents tool on|off`
@@ -585,6 +563,7 @@ export default function (pi: ExtensionAPI) {
         fleet,
         outbox,
         reloadCustomAgents: () => reloadCustomAgents(),
+        trackRun: trackWorkflowRun,
         entry,
       }),
   };
@@ -624,15 +603,6 @@ export default function (pi: ExtensionAPI) {
     fleet,
     outbox,
     agentActivity,
-    isWorkflowsEnabled,
-    isWorkflowsPinned,
-    setWorkflowsDisabledByCollision: () => {
-      workflowsEnabled = false;
-      widget.update();
-      fleet.update();
-    },
-    isWorktreeIsolationEnabled,
-    isSchedulingEnabled,
     reloadCustomAgents: () => reloadCustomAgents(),
     trackRun: trackWorkflowRun,
   });
@@ -721,7 +691,7 @@ export default function (pi: ExtensionAPI) {
     return {
       entries: [...event.entries, {
         type: "custom_message" as const,
-        customType: "subagent-notification",
+        customType: NOTIFICATION_MESSAGE_TYPE,
         content: message.content,
         display: true,
         details: message.details,
@@ -749,39 +719,31 @@ export default function (pi: ExtensionAPI) {
     workflowRuns.clear();
   };
 
-  const resolveMention = (name: string) => manager.resolveMention(name);
+  const resolveMention = (name: string) => resolveMentionTarget(manager, name);
 
   registerToolReportingUsage(pi, createGetResultTool({
     resolveAgentRef,
     resolveMention,
     isShowCostEnabled,
     outbox,
-    pi,
   }), () => reportUsage, pendingUsage);
 
   registerToolReportingUsage(pi, createSteerTool({
     resolveAgentRef,
-    resolveMention,
     workflowTasks,
     isShowCostEnabled,
-    outbox,
     pi,
   }), () => reportUsage, pendingUsage);
 
   registerToolReportingUsage(pi, createAnswerTool({
     resolveAgentRef,
-    resolveMention,
-    isShowCostEnabled,
-    outbox,
-    pi,
   }), () => reportUsage, pendingUsage);
 
   const settingsDeps: SettingsMenuDeps = {
     pi,
     manager,
-    widget,
-    fleet,
     scheduler,
+    startScheduler: (ctx) => startScheduler(pi, ctx, manager, scheduler),
     reloadCustomAgents: () => reloadCustomAgents(),
     getStrictAgentFiles: () => strictAgentFiles,
     setStrictAgentFiles: (b) => { strictAgentFiles = b; },

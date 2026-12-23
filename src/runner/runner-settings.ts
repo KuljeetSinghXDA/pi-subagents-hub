@@ -21,31 +21,40 @@ export function getDefaultMaxTurns(): number | undefined { return defaultMaxTurn
 /** Set the default max turns value. undefined or 0 = unlimited, otherwise minimum 1. */
 export function setDefaultMaxTurns(n: number | undefined): void { defaultMaxTurns = normalizeMaxTurns(n); }
 
+export type MaxTurnsLookup = (type: string) => number | undefined;
+
+const globalMaxTurnsLookup: MaxTurnsLookup = (type) => getAgentConfig(type)?.maxTurns;
+
+/**
+ * The turn limit a run of `type` enforces. One resolver for spawns and resumes;
+ * `lookup` reads the agent registry the type belongs to (the process-global one
+ * by default, or a branch's). A spawn prefers the call's explicit limit; a
+ * resume prefers the agent file's current `max_turns`, then the call's, then
+ * the limit it was spawned with. `undefined` = unlimited.
+ */
+export function resolveMaxTurns(
+  type: string,
+  options: {
+    lookup?: MaxTurnsLookup;
+    explicit?: number;
+    spawned?: number;
+    resume?: boolean;
+  } = {},
+): number | undefined {
+  const configMaxTurns = (options.lookup ?? globalMaxTurnsLookup)(type);
+  const ordered = options.resume
+    ? [configMaxTurns, options.explicit, options.spawned, defaultMaxTurns]
+    : [options.explicit, configMaxTurns, defaultMaxTurns];
+  return normalizeMaxTurns(ordered.find((n) => n != null));
+}
+
 /**
  * The turn limit a run of `type` will actually enforce: an explicit value if the
  * caller supplied one, else the agent's own `max_turns`, else the project
  * default. `undefined` = unlimited.
  */
 export function resolveEffectiveMaxTurns(type: string, explicit?: number): number | undefined {
-  return normalizeMaxTurns(explicit ?? getAgentConfig(type)?.maxTurns ?? defaultMaxTurns);
-}
-
-/**
- * Turn budget for one resumed run, resolved by a caller that owns the agent
- * registry the agent came from: the agent file's `max_turns`, else the resume
- * call's, else the limit the agent was spawned with, else the project default.
- *
- * A nested resume passes its branch's registry entry here. Letting
- * {@link resumeAgent} look the type up again would read the process-global
- * registry, so a same-named agent in the main config could impose a limit the
- * branch never set — or replace an explicit unlimited with its own ceiling.
- */
-export function resolveResumeTurnLimit(
-  configMaxTurns: number | undefined,
-  explicit: number | undefined,
-  spawnedMaxTurns: number | undefined,
-): number | undefined {
-  return normalizeMaxTurns(configMaxTurns ?? explicit ?? spawnedMaxTurns ?? defaultMaxTurns);
+  return resolveMaxTurns(type, { explicit });
 }
 
 /**
@@ -115,6 +124,53 @@ export function isUncutPromptProvider(provider?: string): boolean {
   return false;
 }
 
+export type ConfiguredModelFailure = "not-found" | "unavailable";
+
+export interface ConfiguredModelResult {
+  model: Model<any> | undefined;
+  reason?: ConfiguredModelFailure;
+}
+
+/**
+ * Resolve a pinned `model:` against the registry in one pass. When it resolves
+ * to nothing, `reason` distinguishes a model the registry does not know from
+ * one it knows but cannot offer (provider not authenticated or model disabled)
+ * — the wording the spawn warning uses.
+ */
+export function resolveConfiguredModel(
+  registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[] },
+  configModel: string | undefined,
+): ConfiguredModelResult {
+  if (!configModel) return { model: undefined };
+  const slashIdx = configModel.indexOf("/");
+  let found: Model<any> | undefined;
+  if (slashIdx !== -1) {
+    const provider = configModel.slice(0, slashIdx);
+    const modelId = configModel.slice(slashIdx + 1);
+
+    const available = registry.getAvailable?.();
+    const availableKeys = available
+      ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
+      : undefined;
+    const isAvailable = (p: string, id: string) =>
+      !availableKeys || availableKeys.has(`${p}/${id}`);
+
+    found = registry.find(provider, modelId);
+    if (found && isAvailable(provider, modelId)) return { model: found };
+  }
+  const available = registry.getAvailable?.();
+  if (available) {
+    const resolved = resolveModel(configModel, {
+      find: registry.find.bind(registry),
+      getAll: () => available,
+    });
+    if (typeof resolved !== "string") return { model: resolved };
+  }
+
+  const notFound = slashIdx === -1 || !found;
+  return { model: undefined, reason: notFound ? "not-found" : "unavailable" };
+}
+
 /**
  * Try to find the right model for an agent type.
  * Priority: explicit option > config.model > parent model.
@@ -124,31 +180,5 @@ export function resolveDefaultModel(
   registry: { find(provider: string, modelId: string): Model<any> | undefined; getAvailable?(): Model<any>[] },
   configModel?: string,
 ): Model<any> | undefined {
-  if (configModel) {
-    const slashIdx = configModel.indexOf("/");
-    if (slashIdx !== -1) {
-      const provider = configModel.slice(0, slashIdx);
-      const modelId = configModel.slice(slashIdx + 1);
-
-      const available = registry.getAvailable?.();
-      const availableKeys = available
-        ? new Set(available.map((m: any) => `${m.provider}/${m.id}`))
-        : undefined;
-      const isAvailable = (p: string, id: string) =>
-        !availableKeys || availableKeys.has(`${p}/${id}`);
-
-      const found = registry.find(provider, modelId);
-      if (found && isAvailable(provider, modelId)) return found;
-    }
-    const available = registry.getAvailable?.();
-    if (available) {
-      const resolved = resolveModel(configModel, {
-        find: registry.find.bind(registry),
-        getAll: () => available,
-      });
-      if (typeof resolved !== "string") return resolved;
-    }
-  }
-
-  return parentModel;
+  return resolveConfiguredModel(registry, configModel).model ?? parentModel;
 }

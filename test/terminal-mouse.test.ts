@@ -4,61 +4,11 @@ import {
   disableTerminalMouse,
   ENABLE_TERMINAL_MOUSE,
   enableTerminalMouse,
-  parseMouseInput,
   parseTerminalMouseEvents,
 } from "../src/ui/terminal-mouse.js";
 
 /** SGR mouse report helper. */
 const mouse = (button: number, release = false, x = 10, y = 5) => `\x1b[<${button};${x};${y}${release ? "m" : "M"}`;
-
-describe("parseMouseInput", () => {
-  it("reads wheel up and down as signed logical lines", () => {
-    expect(parseMouseInput(mouse(64)).wheelDelta).toBeLessThan(0); // up
-    expect(parseMouseInput(mouse(65)).wheelDelta).toBeGreaterThan(0); // down
-  });
-
-  it("keeps the direction when modifiers are set", () => {
-    // wheel up + shift (4) / wheel down + ctrl (16)
-    expect(parseMouseInput(mouse(68)).wheelDelta).toBeLessThan(0);
-    expect(parseMouseInput(mouse(81)).wheelDelta).toBeGreaterThan(0);
-  });
-
-  it("ignores horizontal wheels (no vertical motion)", () => {
-    expect(parseMouseInput(mouse(66)).wheelDelta).toBe(0);
-    expect(parseMouseInput(mouse(67)).wheelDelta).toBe(0);
-    expect(parseMouseInput(mouse(66)).sawMouse).toBe(true);
-  });
-
-  it("flags clicks and releases as mouse input without wheel motion", () => {
-    expect(parseMouseInput(mouse(0))).toEqual({ wheelDelta: 0, sawMouse: true });
-    expect(parseMouseInput(mouse(0, true))).toEqual({ wheelDelta: 0, sawMouse: true });
-  });
-
-  it("sums several reports in one chunk (terminals batch)", () => {
-    const two = parseMouseInput(mouse(65) + mouse(65)).wheelDelta;
-    const one = parseMouseInput(mouse(65)).wheelDelta;
-    expect(two).toBe(one * 2);
-    // Mixed directions cancel.
-    expect(parseMouseInput(mouse(65) + mouse(64)).wheelDelta).toBe(0);
-  });
-
-  it("leaves ordinary input alone", () => {
-    for (const data of ["", "a", "\r", "\x1b[A", "\x1b[1;5B", "hello world"]) {
-      expect(parseMouseInput(data)).toEqual({ wheelDelta: 0, sawMouse: false });
-    }
-  });
-
-  it("ignores malformed lookalikes", () => {
-    expect(parseMouseInput("\x1b[<abc;1;1M")).toEqual({ wheelDelta: 0, sawMouse: false });
-    expect(parseMouseInput("\x1b[<64;1;1")).toEqual({ wheelDelta: 0, sawMouse: false });
-  });
-
-  it("finds a report embedded in other input", () => {
-    const parsed = parseMouseInput(`ab${mouse(65)}cd`);
-    expect(parsed.sawMouse).toBe(true);
-    expect(parsed.wheelDelta).toBeGreaterThan(0);
-  });
-});
 
 describe("enable/disableTerminalMouse", () => {
   const regular = () => ({ mode: "regular", terminal: { write: vi.fn() } });
@@ -92,6 +42,9 @@ describe("enable/disableTerminalMouse", () => {
 });
 
 describe("parseTerminalMouseEvents", () => {
+  const wheelDelta = (data: string) =>
+    parseTerminalMouseEvents(data).reduce((sum, ev) => sum + (ev.type === "wheel" ? ev.wheelDelta ?? 0 : 0), 0);
+
   it("parses press, drag, and release events with coordinates", () => {
     const press = parseTerminalMouseEvents(mouse(0, false, 22, 10));
     expect(press).toEqual([{ type: "press", button: "left", x: 22, y: 10 }]);
@@ -111,8 +64,32 @@ describe("parseTerminalMouseEvents", () => {
     expect(down).toEqual([{ type: "wheel", button: "none", x: 15, y: 8, wheelDelta: 3 }]);
   });
 
-  it("returns empty array for non-mouse input", () => {
-    expect(parseTerminalMouseEvents("hello")).toEqual([]);
-    expect(parseTerminalMouseEvents("")).toEqual([]);
+  it("keeps the wheel direction when modifiers are set", () => {
+    expect(wheelDelta(mouse(68))).toBeLessThan(0);
+    expect(wheelDelta(mouse(81))).toBeGreaterThan(0);
+  });
+
+  it("reports horizontal wheels with no vertical motion", () => {
+    expect(wheelDelta(mouse(66))).toBe(0);
+    expect(wheelDelta(mouse(67))).toBe(0);
+    expect(parseTerminalMouseEvents(mouse(66))).toHaveLength(1);
+  });
+
+  it("sums several reports in one chunk (terminals batch)", () => {
+    expect(wheelDelta(mouse(65) + mouse(65))).toBe(6);
+    expect(wheelDelta(mouse(65) + mouse(64))).toBe(0);
+    expect(parseTerminalMouseEvents(mouse(65) + mouse(0))).toHaveLength(2);
+  });
+
+  it("returns empty array for non-mouse and malformed input", () => {
+    for (const data of ["", "hello", "\x1b[A", "\x1b[<abc;1;1M", "\x1b[<64;1;1"]) {
+      expect(parseTerminalMouseEvents(data)).toEqual([]);
+    }
+  });
+
+  it("finds a report embedded in other input", () => {
+    const events = parseTerminalMouseEvents(`ab${mouse(65)}cd`);
+    expect(events).toHaveLength(1);
+    expect(events[0]).toMatchObject({ type: "wheel", wheelDelta: 3 });
   });
 });

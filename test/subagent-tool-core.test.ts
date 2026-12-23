@@ -45,8 +45,8 @@ describe("subagent-tool-core", () => {
     });
 
     it("finds oldest open or delivered question by default", () => {
-      const q1: AgentQuestion = { id: "q-1", question: "first?", mode: "mailbox", state: "delivered", askedAt: 100 };
-      const q2: AgentQuestion = { id: "q-2", question: "second?", mode: "mailbox", state: "open", askedAt: 200 };
+      const q1: AgentQuestion = { id: "q-1", question: "first?", state: "delivered", askedAt: 100 };
+      const q2: AgentQuestion = { id: "q-2", question: "second?", state: "open", askedAt: 200 };
       const rec = makeRecord({ questions: [q1, q2] });
 
       const res = resolveTargetQuestion(rec);
@@ -54,8 +54,8 @@ describe("subagent-tool-core", () => {
     });
 
     it("finds question by specific id", () => {
-      const q1: AgentQuestion = { id: "q-1", question: "first?", mode: "mailbox", state: "open", askedAt: 100 };
-      const q2: AgentQuestion = { id: "q-2", question: "second?", mode: "mailbox", state: "open", askedAt: 200 };
+      const q1: AgentQuestion = { id: "q-1", question: "first?", state: "open", askedAt: 100 };
+      const q2: AgentQuestion = { id: "q-2", question: "second?", state: "open", askedAt: 200 };
       const rec = makeRecord({ questions: [q1, q2] });
 
       const res = resolveTargetQuestion(rec, "q-2");
@@ -63,7 +63,7 @@ describe("subagent-tool-core", () => {
     });
 
     it("returns closed reason when target question is closed or dropped", () => {
-      const q1: AgentQuestion = { id: "q-1", question: "drop?", mode: "mailbox", state: "dropped", askedAt: 100 };
+      const q1: AgentQuestion = { id: "q-1", question: "drop?", state: "dropped", askedAt: 100 };
       const rec = makeRecord({ questions: [q1] });
 
       const res = resolveTargetQuestion(rec, "q-1");
@@ -76,7 +76,7 @@ describe("subagent-tool-core", () => {
     it("delivers answer to session and updates state", async () => {
       const steer = vi.fn().mockResolvedValue(undefined);
       const session = { steer } as any;
-      const q: AgentQuestion = { id: "q-1", question: "proceed?", mode: "mailbox", state: "open", askedAt: 100 };
+      const q: AgentQuestion = { id: "q-1", question: "proceed?", state: "open", askedAt: 100 };
       const rec = makeRecord({ session, questions: [q] });
 
       const result = await deliverQuestionAnswer({
@@ -94,7 +94,7 @@ describe("subagent-tool-core", () => {
     });
 
     it("enqueues steer in pendingSteers when session is absent", async () => {
-      const q: AgentQuestion = { id: "q-1", question: "proceed?", mode: "mailbox", state: "open", askedAt: 100 };
+      const q: AgentQuestion = { id: "q-1", question: "proceed?", state: "open", askedAt: 100 };
       const rec = makeRecord({ session: undefined, questions: [q] });
 
       const result = await deliverQuestionAnswer({
@@ -113,7 +113,7 @@ describe("subagent-tool-core", () => {
     it("rolls back state if steer throws", async () => {
       const steer = vi.fn().mockRejectedValue(new Error("steer failed"));
       const session = { steer } as any;
-      const q: AgentQuestion = { id: "q-1", question: "proceed?", mode: "mailbox", state: "open", askedAt: 100 };
+      const q: AgentQuestion = { id: "q-1", question: "proceed?", state: "open", askedAt: 100 };
       const rec = makeRecord({ session, questions: [q] });
 
       const result = await deliverQuestionAnswer({

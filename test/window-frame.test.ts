@@ -9,25 +9,18 @@
  * through them, so a hand-rolled copy cannot grow back unnoticed.
  */
 import { readdirSync, readFileSync } from "node:fs";
-import { stripTerminalSequences, visibleWidth } from "@earendil-works/pi-tui";
+import { visibleWidth } from "@earendil-works/pi-tui";
 import { describe, expect, it } from "vitest";
 import {
-  ASCII_PANE_BOX,
   clampMasterListWidth,
   type FooterHint,
   FRAME_BARS,
   footerBand,
   frameEdge,
-  frameRow,
-  leftPaneWidth,
   MASTER_LIST_WIDTH,
   masterPaneGeometry,
   PI_PANE_BOX,
   paneBodyHeight,
-  paneGeometry,
-  paneRightWidth,
-  paneRule,
-  type RuleCell,
   renderWindow,
   splitEdge,
   UNICODE_PANE_BOX,
@@ -35,41 +28,12 @@ import {
 } from "../src/ui/window-frame.js";
 
 
-describe("pane geometry", () => {
-  it("partitions the width between the three bars and both cells", () => {
-    for (const width of [30, 60, 100, 137]) {
-      for (const pad of [0, 1]) {
-        const left = leftPaneWidth(width, 18, pad);
-        const right = paneRightWidth(width, left, pad);
-        // `│` pad cell pad `│` pad cell pad `│`
-        expect(left + right + FRAME_BARS + 4 * pad, `w=${width} pad=${pad}`).toBe(width);
-      }
-    }
-  });
-
-  it("gives the left cell a third at most, and the right its last column", () => {
-    for (const width of [8, 12, 20, 55]) {
-      const left = leftPaneWidth(width, 18);
-      const available = Math.max(2, width - FRAME_BARS);
-      expect(left).toBeGreaterThanOrEqual(1);
-      expect(left).toBeLessThanOrEqual(Math.floor(available / 3));
-      expect(paneRightWidth(width, left)).toBeGreaterThanOrEqual(1);
-    }
-    // Comfortable widths take the cap, not a share of the terminal.
-    expect(leftPaneWidth(100, 18)).toBe(18);
-    expect(leftPaneWidth(200, 18)).toBe(18);
-  });
-});
-
 describe("master pane geometry", () => {
   it("pins the hub's master at 18 content columns at every two-pane width", () => {
     expect(MASTER_LIST_WIDTH).toBe(18);
     for (const width of [60, 100, 120]) {
       expect(masterPaneGeometry(width).listWidth, `w=${width}`).toBe(MASTER_LIST_WIDTH);
     }
-    // The inspector's own policy still gives way at the tightest two-pane
-    // width; the hub's pin is what keeps its divider in one column.
-    expect(paneGeometry(60).listWidth).toBeLessThan(MASTER_LIST_WIDTH);
   });
 
   it("gives the master cell way rather than tearing a narrow window", () => {
@@ -81,7 +45,7 @@ describe("master pane geometry", () => {
   it("partitions the width between the three bars and both cells", () => {
     for (const width of [12, 24, 60, 100, 137]) {
       for (const pad of [0, 1]) {
-        const panes = masterPaneGeometry(width, pad);
+        const panes = masterPaneGeometry(width, MASTER_LIST_WIDTH, pad);
         expect(panes.listWidth + panes.detailWidth + FRAME_BARS + 4 * pad, `w=${width} pad=${pad}`).toBe(width);
       }
     }
@@ -89,23 +53,10 @@ describe("master pane geometry", () => {
 });
 
 describe("window chrome", () => {
-  it("draws edges corner to corner in either glyph tier", () => {
+  it("draws edges corner to corner", () => {
     expect(frameEdge(12, UNICODE_PANE_BOX, "top")).toBe(`╭${"─".repeat(10)}╮`);
     expect(frameEdge(12, UNICODE_PANE_BOX, "bottom")).toBe(`╰${"─".repeat(10)}╯`);
-    expect(frameEdge(6, ASCII_PANE_BOX, "top")).toBe("+----+");
     expect(frameEdge(1, UNICODE_PANE_BOX, "top")).toBe("╭╮");
-  });
-
-  it("pads a content row to exactly the width, bars in their columns", () => {
-    const plain = (s: string) => s;
-    const row = frameRow(20, "hello", UNICODE_PANE_BOX, plain);
-    expect(row).toBe(`│ hello${" ".repeat(11)} │`);
-    expect(row.length).toBe(20);
-    // Overlong content is clamped inside the bars; the row never wraps.
-    const long = frameRow(20, "x".repeat(50), UNICODE_PANE_BOX, plain, "~");
-    expect(visibleWidth(long)).toBe(20);
-    expect(stripTerminalSequences(long).endsWith(" │")).toBe(true);
-    expect(stripTerminalSequences(long)).toContain("~");
   });
 
   it("puts a tee where the two panes meet, title included", () => {
@@ -199,69 +150,7 @@ describe("the band rule row", () => {
   });
 });
 
-describe("pane rules", () => {
-  const cellText = (cell: RuleCell) => cell.lead + (cell.title ?? "") + cell.rule;
-  const line = (rule: { leftTee: string; left: RuleCell; tee: string; right: RuleCell; rightTee: string }) =>
-    rule.leftTee + cellText(rule.left) + rule.tee + cellText(rule.right) + rule.rightTee;
-
-  it("draws the two cells between their bars, one tee where the panes meet", () => {
-    const titled = paneRule({
-      leftWidth: 18,
-      rightWidth: 79,
-      box: UNICODE_PANE_BOX,
-      leftTitle: "Phases",
-      rightTitle: "Verify \u00b7 1 agent",
-    });
-    expect(line(titled)).toBe(`\u251c Phases ${"\u2500".repeat(10)}\u252c Verify \u00b7 1 agent ${"\u2500".repeat(61)}\u2524`);
-    expect(visibleWidth(line(titled))).toBe(100);
-    // Untitled: the whole line is rule, and the pane bar is the plain vertical.
-    const plain = paneRule({ leftWidth: 18, rightWidth: 79, box: UNICODE_PANE_BOX });
-    expect(line(plain)).toBe(`\u251c${"\u2500".repeat(18)}\u2502${"\u2500".repeat(79)}\u2524`);
-    expect(plain.left.title).toBeUndefined();
-    expect(plain.tee).toBe("\u2502");
-  });
-
-  it("swaps the whole rule for the ASCII tier, one column per glyph", () => {
-    const titled = paneRule({
-      leftWidth: 18,
-      rightWidth: 79,
-      box: ASCII_PANE_BOX,
-      leftTitle: "Phases",
-      rightTitle: "Verify \u00b7 1 agent",
-    });
-    expect(line(titled)).toBe(`+ Phases ${"-".repeat(10)}+ Verify \u00b7 1 agent ${"-".repeat(61)}+`);
-    expect(visibleWidth(line(titled))).toBe(100);
-    expect(line(paneRule({ leftWidth: 18, rightWidth: 79, box: ASCII_PANE_BOX })))
-      .toBe(`+${"-".repeat(18)}|${"-".repeat(79)}+`);
-  });
-
-  it("fills each cell to its own width, odd and even, titled or not", () => {
-    for (const width of [2, 3, 5, 16, 17, 18, 19, 80, 81]) {
-      for (const title of [undefined, "Phases", "a title far too long for any cell"]) {
-        for (const titlePadding of ["outside", "inside"] as const) {
-          const cell = paneRule({ leftWidth: width, rightWidth: 79, box: UNICODE_PANE_BOX, leftTitle: title, titlePadding }).left;
-          expect(visibleWidth(cellText(cell)), `w=${width} title=${title} ${titlePadding}`).toBe(width);
-        }
-      }
-    }
-  });
-
-  it("reads a title's padding one of two ways when it has to cut it", () => {
-    // The one column the inspector's two render paths have always differed by:
-    // `outside` cuts the title and keeps the space either side of it, `inside`
-    // cuts ` title ` as one string, so the leading pad gives way first.
-    const outside = paneRule({
-      leftWidth: 18, rightWidth: 79, box: UNICODE_PANE_BOX, leftTitle: "Verify \u00b7 2 agents", titlePadding: "outside",
-    });
-    expect(cellText(outside.left)).toBe(" Verify \u00b7 2 agen\u2026 ");
-    const inside = paneRule({
-      leftWidth: 18, rightWidth: 79, box: UNICODE_PANE_BOX, leftTitle: "Verify \u00b7 2 agents", titlePadding: "inside",
-    });
-    expect(cellText(inside.left)).toBe("  Verify \u00b7 2 age\u2026\u2500");
-    // Both readings are exact: only the bytes differ, never the column count.
-    for (const cell of [outside.left, inside.left]) expect(visibleWidth(cellText(cell))).toBe(18);
-  });
-
+describe("rule glyph access", () => {
   it("keeps the rule's bars in this module alone", () => {
     // A surface that grew a second rule would have to reach for the box's tee
     // fields to pick its bars; the byte-pinned rule lines in the dialog suites
@@ -279,15 +168,14 @@ describe("pane rules", () => {
 
 describe("body height basis", () => {
   it("subtracts the window's own chrome from the overlay's share", () => {
-    expect(paneBodyHeight({ terminalRows: 40, viewportPct: 70, chromeRows: WINDOW_CHROME_ROWS, min: 6, fallbackRows: 22 }))
+    expect(paneBodyHeight({ terminalRows: 40, viewportPct: 70, chromeRows: WINDOW_CHROME_ROWS, min: 6 }))
       .toBe(Math.floor((40 * 70) / 100) - WINDOW_CHROME_ROWS);
-    expect(paneBodyHeight({ terminalRows: 40, viewportPct: 100, chromeRows: WINDOW_CHROME_ROWS, min: 6, fallbackRows: 22 }))
+    expect(paneBodyHeight({ terminalRows: 40, viewportPct: 100, chromeRows: WINDOW_CHROME_ROWS, min: 6 }))
       .toBe(33);
   });
 
-  it("floors at the minimum and falls back when the host reports no rows", () => {
-    expect(paneBodyHeight({ terminalRows: 8, viewportPct: 70, chromeRows: WINDOW_CHROME_ROWS, min: 6, fallbackRows: 22 })).toBe(6);
-    expect(paneBodyHeight({ terminalRows: undefined, viewportPct: 70, chromeRows: WINDOW_CHROME_ROWS, min: 6, fallbackRows: 22 })).toBe(22);
+  it("floors at the minimum", () => {
+    expect(paneBodyHeight({ terminalRows: 8, viewportPct: 70, chromeRows: WINDOW_CHROME_ROWS, min: 6 })).toBe(6);
   });
 });
 

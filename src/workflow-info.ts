@@ -20,7 +20,6 @@ import type { WorkflowRunEntryData } from "./workflow/entry.js";
 import {
   collapse,
   elapsedMs,
-  stats,
   type WorkflowAgentEntry,
   type WorkflowEntryState,
   type WorkflowRunStatus,
@@ -126,7 +125,6 @@ export function workflowResult(task: WorkflowTask): { result?: unknown } {
 
 /** The run summary — carried by the lifecycle events and `workflow_list`. */
 export function toWorkflowInfo(task: WorkflowTask, now = Date.now()): WorkflowInfo {
-  const { failedCount } = stats(task.workflowProgress, task.agentCount);
   return {
     id: task.id,
     name: task.workflowName ?? task.meta?.name ?? task.id,
@@ -135,7 +133,7 @@ export function toWorkflowInfo(task: WorkflowTask, now = Date.now()): WorkflowIn
     durationMs: elapsedMs(task, now),
     agentCount: task.agentCount,
     doneCount: task.doneCount,
-    failedCount,
+    failedCount: task.failedCount,
     totalTokens: task.totalTokens,
     totalToolCalls: task.totalToolCalls,
     phaseLabel: task.phaseLabel,

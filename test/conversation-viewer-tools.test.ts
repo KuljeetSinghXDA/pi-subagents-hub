@@ -53,6 +53,8 @@ function build(session: any, record: Partial<AgentRecord> = {}) {
     expanded: false,
     invalidate,
     assistantComponents: new WeakMap(),
+    userComponents: new WeakMap(),
+    bashComponents: new WeakMap(),
     toolComponents: componentCache,
     toolFeeds: new WeakMap(),
   });

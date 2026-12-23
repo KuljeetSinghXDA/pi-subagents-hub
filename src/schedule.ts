@@ -3,7 +3,7 @@
  *
  * Mirrors the engine shape of pi-cron-schedule/src/scheduler.ts:
  *   - two-Map split (jobs = croner Cron, intervals = setInterval/setTimeout)
- *   - addJob/removeJob/updateJob/scheduleJob/unscheduleJob/executeJob
+ *   - addJob/removeJob/scheduleJob/unscheduleJob/executeJob
  *   - static parsers for cron / "+10m" / "5m" / ISO formats
  *
  * Differences vs pi-cron-schedule:
@@ -171,17 +171,6 @@ export class SubagentScheduler {
     return ok;
   }
 
-  /** Toggle / mutate a job. Re-arms based on the new `enabled` state. */
-  updateJob(id: string, patch: Partial<ScheduledSubagent>): ScheduledSubagent | undefined {
-    const store = this.requireStore();
-    const updated = store.update(id, patch);
-    if (!updated) return undefined;
-    this.unscheduleJob(id);
-    if (updated.enabled) this.scheduleJob(updated);
-    this.emit({ type: "updated", job: updated });
-    return updated;
-  }
-
   /** Next-run time as ISO, or undefined if not currently armed. */
   getNextRun(jobId: string): string | undefined {
     const cron = this.jobs.get(jobId);
@@ -295,6 +284,17 @@ export class SubagentScheduler {
 
     this.persist(id, { lastStatus: "running" });
 
+    // Bookkeeping shared by every terminal outcome — a spawn-time throw and a
+    // run that finishes later must move the counters the same way.
+    const finalize = (status: "success" | "error") => {
+      const current = store.get(id);
+      this.persist(id, {
+        lastRun: new Date().toISOString(),
+        lastStatus: status,
+        runCount: (current?.runCount ?? 0) + 1,
+      });
+    };
+
     // Resolve model at fire time — registry contents may have changed since the
     // job was created (auth added/removed). Fall back silently to spawn-default
     // if resolution fails; the spawn path handles undefined model gracefully.
@@ -340,23 +340,12 @@ export class SubagentScheduler {
       });
     } catch (err) {
       const error = err instanceof Error ? err.message : String(err);
-      this.persist(id, { lastRun: new Date().toISOString(), lastStatus: "error" });
+      finalize("error");
       this.emit({ type: "error", jobId: id, error });
       return;
     }
 
     this.emit({ type: "fired", jobId: id, agentId, name: job.name });
-
-    const finalize = (status: "success" | "error") => {
-      const next = this.getNextRun(id);
-      const current = store.get(id);
-      this.persist(id, {
-        lastRun: new Date().toISOString(),
-        lastStatus: status,
-        runCount: (current?.runCount ?? 0) + 1,
-        nextRun: next,
-      });
-    };
 
     // AgentManager's promise resolves either way (its .catch returns ""), so we
     // can't infer success/failure from the promise — read record.status instead.

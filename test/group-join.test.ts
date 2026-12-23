@@ -32,7 +32,7 @@ describe("GroupJoinManager", () => {
     const mgr = new GroupJoinManager(deliver);
     expect(mgr.onAgentComplete(makeRecord("a"))).toBe("pass");
     expect(deliver).not.toHaveBeenCalled();
-    expect(mgr.isGrouped("a")).toBe(false);
+    expect(mgr.isHolding("a")).toBe(false);
   });
 
   it("holds the first completion and arms the join timeout", () => {
@@ -40,8 +40,9 @@ describe("GroupJoinManager", () => {
     const mgr = new GroupJoinManager(deliver, 30_000);
     mgr.registerGroup("g", ["a", "b"]);
 
-    expect(mgr.isGrouped("a")).toBe(true);
+    expect(mgr.isHolding("a")).toBe(false);
     expect(mgr.onAgentComplete(makeRecord("a"))).toBe("held");
+    expect(mgr.isHolding("a")).toBe(true);
 
     vi.advanceTimersByTime(29_999);
     expect(deliver).not.toHaveBeenCalled();
@@ -61,8 +62,9 @@ describe("GroupJoinManager", () => {
     expect(partial).toBe(false);
 
     // Group is cleaned up — no future deliveries can fire from these ids
-    expect(mgr.isGrouped("a")).toBe(false);
-    expect(mgr.isGrouped("b")).toBe(false);
+    expect(mgr.isHolding("a")).toBe(false);
+    expect(mgr.isHolding("b")).toBe(false);
+    expect(mgr.onAgentComplete(makeRecord("a"))).toBe("pass");
   });
 
   it("delivers partial=true on timeout and re-arms the group for stragglers", () => {
@@ -78,10 +80,10 @@ describe("GroupJoinManager", () => {
     expect(records.map((r: AgentRecord) => r.id)).toEqual(["a"]);
     expect(partial).toBe(true);
 
-    // 'a' was delivered and is dropped from the group; 'b' and 'c' remain as stragglers
-    expect(mgr.isGrouped("a")).toBe(false);
-    expect(mgr.isGrouped("b")).toBe(true);
-    expect(mgr.isGrouped("c")).toBe(true);
+    // 'a' was delivered and is dropped from the group; 'b' and 'c' remain as
+    // stragglers: one of them completing alone does not finish the group.
+    expect(mgr.isHolding("a")).toBe(false);
+    expect(mgr.onAgentComplete(makeRecord("b"))).toBe("held");
   });
 
   it("uses the shorter straggler timeout (15s) regardless of the configured group timeout", () => {
@@ -103,7 +105,8 @@ describe("GroupJoinManager", () => {
 
     expect(deliver.mock.calls[1][0].map((r: AgentRecord) => r.id)).toEqual(["b"]);
     expect(deliver.mock.calls[1][1]).toBe(true);
-    expect(mgr.isGrouped("c")).toBe(true); // 'c' is the remaining straggler now
+    // 'c' is the remaining straggler: completing it finishes the straggler batch.
+    expect(mgr.onAgentComplete(makeRecord("c"))).toBe("delivered");
   });
 
   it("delivers stragglers as a complete batch (partial=false) when all complete before their timeout", () => {
@@ -147,7 +150,7 @@ describe("GroupJoinManager", () => {
 
     vi.advanceTimersByTime(60_000);
     expect(deliver).not.toHaveBeenCalled();
-    expect(mgr.isGrouped("a")).toBe(false);
-    expect(mgr.isGrouped("b")).toBe(false);
+    expect(mgr.onAgentComplete(makeRecord("a"))).toBe("pass");
+    expect(mgr.isHolding("a")).toBe(false);
   });
 });

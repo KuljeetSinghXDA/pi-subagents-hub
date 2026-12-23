@@ -135,7 +135,7 @@ describe("worktree", () => {
       // A killed process reports code 0 with killed: true — the one failure
       // shape that looks like success if only the exit code is checked.
       const wt = await createWorktree(
-        failingPi(args => args[0] === "rev-parse" && args[1] === "HEAD", { code: 0, killed: true }),
+        failingPi(args => args[0] === "rev-parse" && args.includes("HEAD"), { code: 0, killed: true }),
         repoDir,
         "timed-out",
       );

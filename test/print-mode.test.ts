@@ -104,6 +104,8 @@ describe("print mode background notifications", () => {
 
     expect(pi.sendMessage).toHaveBeenCalled();
 
+    // Teardown under real timers: dispose bounds its wait with a timer.
+    vi.useRealTimers();
     await handlers.get("session_shutdown")?.({}, makeHeadlessCtx());
   });
 });

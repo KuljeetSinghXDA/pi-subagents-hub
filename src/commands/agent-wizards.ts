@@ -23,15 +23,20 @@ export interface WizardDeps {
   reloadCustomAgents: () => void;
 }
 
-/** Eject a default agent: write its embedded config as a .md file. */
-export async function ejectAgent(ctx: ExtensionCommandContext, name: string, cfg: AgentConfig, reloadCustomAgents: () => void) {
+/** The "Project (.pi/agents/) / Personal" location prompt, resolved to a directory under the session's cwd. */
+async function chooseAgentsDir(ctx: ExtensionCommandContext): Promise<string | undefined> {
   const location = await ctx.ui.select("Choose location", [
     "Project (.pi/agents/)",
     `Personal (${personalAgentsDir()})`,
   ]);
-  if (!location) return;
+  if (!location) return undefined;
+  return location.startsWith("Project") ? projectAgentsDir(ctx.cwd) : personalAgentsDir();
+}
 
-  const targetDir = location.startsWith("Project") ? projectAgentsDir() : personalAgentsDir();
+/** Eject a default agent: write its embedded config as a .md file. */
+export async function ejectAgent(ctx: ExtensionCommandContext, name: string, cfg: AgentConfig, reloadCustomAgents: () => void) {
+  const targetDir = await chooseAgentsDir(ctx);
+  if (!targetDir) return;
   mkdirSync(targetDir, { recursive: true });
 
   const targetPath = join(targetDir, `${name}.md`);
@@ -49,7 +54,7 @@ export async function ejectAgent(ctx: ExtensionCommandContext, name: string, cfg
 /** Disable an agent: set enabled: false in its .md file, or create a stub for built-in defaults. */
 export async function disableAgent(ctx: ExtensionCommandContext, name: string, reloadCustomAgents: () => void) {
   const cfg = getAgentConfig(name);
-  const file = locateAgentFile(name, cfg?.sourcePath, undefined, cfg?.source);
+  const file = locateAgentFile(name, cfg?.sourcePath, ctx.cwd, cfg?.source);
   if (file) {
     const content = readFileSync(file.path, "utf-8");
     const { content: updated, outcome } = disableInContent(content);
@@ -67,13 +72,8 @@ export async function disableAgent(ctx: ExtensionCommandContext, name: string, r
     return;
   }
 
-  const location = await ctx.ui.select("Choose location", [
-    "Project (.pi/agents/)",
-    `Personal (${personalAgentsDir()})`,
-  ]);
-  if (!location) return;
-
-  const targetDir = location.startsWith("Project") ? projectAgentsDir() : personalAgentsDir();
+  const targetDir = await chooseAgentsDir(ctx);
+  if (!targetDir) return;
   mkdirSync(targetDir, { recursive: true });
 
   const targetPath = join(targetDir, `${name}.md`);
@@ -85,7 +85,7 @@ export async function disableAgent(ctx: ExtensionCommandContext, name: string, r
 /** Enable a disabled agent by removing enabled: false from its frontmatter. */
 export async function enableAgent(ctx: ExtensionCommandContext, name: string, reloadCustomAgents: () => void) {
   const cfg = getAgentConfig(name);
-  const file = locateAgentFile(name, cfg?.sourcePath, undefined, cfg?.source);
+  const file = locateAgentFile(name, cfg?.sourcePath, ctx.cwd, cfg?.source);
   if (!file) return;
 
   const content = readFileSync(file.path, "utf-8");
@@ -107,13 +107,8 @@ export async function enableAgent(ctx: ExtensionCommandContext, name: string, re
 }
 
 export async function showCreateWizard(ctx: ExtensionCommandContext, deps: WizardDeps) {
-  const location = await ctx.ui.select("Choose location", [
-    "Project (.pi/agents/)",
-    `Personal (${personalAgentsDir()})`,
-  ]);
-  if (!location) return;
-
-  const targetDir = location.startsWith("Project") ? projectAgentsDir() : personalAgentsDir();
+  const targetDir = await chooseAgentsDir(ctx);
+  if (!targetDir) return;
 
   const method = await ctx.ui.select("Creation method", [
     "Generate with Pi (recommended)",

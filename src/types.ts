@@ -119,7 +119,7 @@ export interface AgentConfig {
    * declared it (see package-resources.ts) — those files live under pi's install
    * root, so `/agents` treats them as read-only and offers Eject instead of Edit.
    */
-  source?: "default" | "project" | "global" | "package";
+  source?: "project" | "global" | "package";
   /** Path of the .md it was loaded from. Unset for embedded defaults. */
   sourcePath?: string;
 }
@@ -203,9 +203,8 @@ export interface AgentQuestion {
   question: string;
   /** What the child tried and why it cannot resolve this itself. */
   context?: string;
-  /** What the child does unless an answer arrives (mailbox mode). */
+  /** What the child does unless an answer arrives. */
   assumption?: string;
-  mode: "mailbox" | "block";
   state: QuestionState;
   askedAt: number;
   answer?: string;
@@ -299,12 +298,12 @@ export interface AgentRecord {
    */
   detachParentAbort?: () => void;
   /**
-   * Present only while a SPAWN is queued: resolves when it leaves the queue,
-   * started or aborted. `spawnAndWait` waits on this because a freshly queued
-   * spawn has no `promise` yet. A parked record whose gate reopen was queued
-   * carries no `startGate` — the parked run already has a `promise`. Always
-   * resolves, never rejects — a rejection would escape into the caller's tool
-   * `execute` and take down pi's whole Promise.all tool batch.
+   * Present while a record waits in the queue or for its startup to install its
+   * `promise`: resolves when the run starts (its promise is set), fails, or the
+   * queue entry is released/aborted. `spawnAndWait` and `waitForRecord` wait on
+   * this instead of polling. Always resolves, never rejects — a rejection would
+   * escape into the caller's tool `execute` and take down pi's whole
+   * Promise.all tool batch.
    */
   startGate?: Promise<void>;
   groupId?: string;
@@ -506,8 +505,6 @@ export interface ScheduledSubagent {
   createdAt: string;
   lastRun?: string;
   lastStatus?: "success" | "error" | "running";
-  /** Refreshed on every fire and on store load. */
-  nextRun?: string;
   runCount: number;
 }
 

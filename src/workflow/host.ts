@@ -76,7 +76,6 @@ export interface WorkflowHostOptions {
    * reports for them, and it has its own concurrency cap.
    */
   workflowId?: string;
-  gateTimeoutMs?: number;
   /**
    * The session's live activity map — the one the hub's run pages read for a
    * running child's tool/stream tail. Registered here so workflow children
@@ -207,7 +206,6 @@ function toSpawnResult(record: AgentRecord, baseline?: InvocationUsage): Workflo
       // parse. A child asked for a schema that produced none never reaches
       // here — `runAgent` reports that through `failure`.
       text: record.structuredJson ?? record.result ?? "",
-      ...(record.structuredRetried ? { structuredRetried: true } : {}),
     };
   }
   // "stopped" is someone reaching in and stopping this child — /agents, the
@@ -259,7 +257,7 @@ export function createWorkflowHost(deps: WorkflowHostOptions): WorkflowHost {
   async function executeGate(command: string, cwd: string): Promise<WorkflowGateResult> {
     const result = await pi.exec(GATE_SHELL[0], [GATE_SHELL[1], command], {
       cwd,
-      timeout: deps.gateTimeoutMs ?? DEFAULT_GATE_TIMEOUT_MS,
+      timeout: DEFAULT_GATE_TIMEOUT_MS,
       ...(deps.signal !== undefined ? { signal: deps.signal } : {}),
     });
     const output = [result.stdout, result.stderr]

@@ -139,12 +139,20 @@ export async function createWorktree(
    */
   baseDir: string = tmpdir(),
 ): Promise<WorktreeInfo | undefined> {
-  // Verify we're in a git repo with at least one commit (HEAD must exist)
+  // Verify we're in a git repo with at least one commit (HEAD must exist), and
+  // learn where cwd sits inside it — one git invocation for all three answers.
   let baseSha: string;
   let subdir: string;
   try {
-    await git(pi, cwd, ["rev-parse", "--is-inside-work-tree"], 5000);
-    baseSha = await git(pi, cwd, ["rev-parse", "HEAD"], 5000);
+    const lines = (await git(
+      pi,
+      cwd,
+      ["rev-parse", "--is-inside-work-tree", "--show-toplevel", "HEAD"],
+      5000,
+    )).split(/\r?\n/);
+    const [insideWorkTree, topLevel, head] = lines;
+    if (insideWorkTree !== "true" || !topLevel || !head) return undefined;
+    baseSha = head;
     // Where cwd sits inside the repo ("" at the root): the agent must work at
     // the same subdirectory inside the copy, or a monorepo-package cwd would
     // silently widen to the whole repo. realpath both sides — git emits
@@ -152,7 +160,6 @@ export async function createWorktree(
     // on Windows, as an 8.3 short name (C:\Users\RUNNER~1). Only the native
     // realpath expands those; the JS one keeps them, and relative() then
     // climbs out of the worktree back into the original checkout.
-    const topLevel = await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
     subdir = relative(nativeRealpath(topLevel), nativeRealpath(cwd));
   } catch {
     return undefined;

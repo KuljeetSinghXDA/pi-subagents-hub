@@ -3,15 +3,18 @@
  */
 
 import { abortable } from "../abortable.js";
-import { resumeAgent, type ToolActivity } from "../agent-runner.js";
+import { type ResumeAgentOptions, resumeAgent, type ToolActivity } from "../agent-runner.js";
+import { resolveMaxTurns } from "../runner/runner-settings.js";
 import type { AgentRecord } from "../types.js";
 import { addUsage, type LifetimeUsage } from "../usage.js";
 import type { AgentRegistry } from "./agent-registry.js";
 import type { ConcurrencyPool } from "./concurrency-pool.js";
 import {
+  armStartGate,
   type CompactionInfo,
   cleanupRecordOutput,
   countToolUse,
+  dropOpenQuestions,
   externallyHalted,
   gateOf,
   occupiesPoolSlot,
@@ -25,11 +28,11 @@ export interface ResumeDeps {
   pool: ConcurrencyPool;
   unpause: (id: string, prompt?: string) => boolean;
   /** Remember a run's promise until it settles, for waitForSettled. */
-  trackRun?: (promise: Promise<unknown>) => void;
+  trackRun: (promise: Promise<unknown>) => void;
   abort: (id: string) => boolean;
   drainQueue: () => void;
   abortOwnedChildren: (id: string) => void;
-  waitForBackgroundChild?: (parentId: string, signal?: AbortSignal) => Promise<boolean>;
+  waitForBackgroundChild: (parentId: string, signal?: AbortSignal) => Promise<boolean>;
   onComplete?: (record: AgentRecord) => void;
   onStart?: (record: AgentRecord) => void;
   onUsage?: (record: AgentRecord, usage: LifetimeUsage) => void;
@@ -55,31 +58,9 @@ export function settleOutcome(
   // A run that settles as an abort or failure takes its open ask_parent
   // questions with it: nobody answers a dead run, and the error surfaces must
   // not dangle a footer for questions that will never be resolved.
-  if (aborted || failure) {
-    for (const q of record.questions ?? []) {
-      if (q.state === "open" || q.state === "delivered") q.state = "dropped";
-    }
-  }
+  if (aborted || failure) dropOpenQuestions(record);
   record.result = text;
   record.completedAt ??= Date.now();
-}
-
-/**
- * Turn limit handed to `resumeAgent`.
- *
- * A caller that already resolved the budget (a nested resume, against its
- * branch's registry) is trusted: `undefined` means unlimited and must not be
- * replaced by the spawn budget, nor looked up again in the global registry.
- * Everyone else keeps the historical fill-in from the limit the agent was
- * spawned with; the runner then applies the type's own `max_turns` and the
- * project default.
- */
-function resumeLimit(
-  record: AgentRecord,
-  options?: ResumeOptions,
-): { maxTurns?: number; maxTurnsResolved?: true } {
-  if (options?.maxTurnsResolved) return { maxTurns: options.maxTurns, maxTurnsResolved: true };
-  return { maxTurns: options?.maxTurns ?? record.invocation?.maxTurns };
 }
 
 export function failResume(record: AgentRecord, err: unknown): void {
@@ -87,10 +68,129 @@ export function failResume(record: AgentRecord, err: unknown): void {
     record.status = "error";
     record.error = err instanceof Error ? err.message : String(err);
   }
-  for (const q of record.questions ?? []) {
-    if (q.state === "open" || q.state === "delivered") q.state = "dropped";
-  }
+  dropOpenQuestions(record);
   record.completedAt ??= Date.now();
+}
+
+/**
+ * Turn budget handed to `resumeAgent`. A caller that already resolved it (a
+ * nested resume, against its branch's registry) is trusted, `undefined` meaning
+ * unlimited; everyone else resolves against the process-global registry with
+ * the resume precedence.
+ */
+function resumeTurnBudget(
+  record: AgentRecord,
+  options?: ResumeOptions,
+): { maxTurns?: number; maxTurnsResolved?: true } {
+  if (options?.maxTurnsResolved) return { maxTurns: options.maxTurns, maxTurnsResolved: true };
+  return {
+    maxTurns: resolveMaxTurns(record.type, {
+      explicit: options?.maxTurns,
+      spawned: record.invocation?.maxTurns,
+      resume: true,
+    }),
+    maxTurnsResolved: true,
+  };
+}
+
+interface ResumeRunHooks {
+  /** Background-only: take a pool slot before `onStart`. */
+  acquireSlot?: boolean;
+  onStart?: () => void;
+  onStarted?: () => void;
+  onCheckpoint?: () => void;
+}
+
+/**
+ * Reset the record for a new run, arm its abort plumbing, and build the runner
+ * callbacks. Shared by the foreground and background resume paths.
+ */
+function beginResumeRun(
+  deps: ResumeDeps,
+  id: string,
+  record: AgentRecord,
+  parentSignal: AbortSignal | undefined,
+  options: ResumeOptions | undefined,
+  isBackground: boolean,
+  hooks: ResumeRunHooks = {},
+): ResumeAgentOptions {
+  record.isBackground = isBackground;
+  record.status = "running";
+  record.seenToolCalls = new Set();
+  record.startedAt = Date.now();
+  record.completedAt = undefined;
+  record.result = undefined;
+  record.error = undefined;
+
+  if (hooks.acquireSlot && occupiesPoolSlot(record)) {
+    record.chargedPool = "background";
+    deps.pool.acquireSlot(record);
+  }
+  try { hooks.onStart?.(); } catch (err) {
+    console.error("[pi-subagents-hub] resume start callback failed:", err);
+  }
+
+  const abortController = new AbortController();
+  record.abortController = abortController;
+  deps.pool.armParentAbort(record, parentSignal, () => deps.abort(id));
+  if (parentSignal?.aborted) deps.abort(id);
+
+  try { hooks.onStarted?.(); } catch { /* ignore */ }
+  // After onStarted: the wireNewRun hook has created the run's output transcript,
+  // so the checkpoint carries its path.
+  hooks.onCheckpoint?.();
+
+  return {
+    type: record.type,
+    ...resumeTurnBudget(record, options),
+    onTurnEnd: options?.onTurnEnd,
+    onToolActivity: (activity: ToolActivity) => {
+      countToolUse(record, activity);
+      options?.onToolActivity?.(activity);
+    },
+    onTextDelta: options?.onTextDelta,
+    onAssistantUsage: (usage: LifetimeUsage) => {
+      addUsage(record.lifetimeUsage, usage);
+      addUsage(record.ownUsage, usage);
+      deps.onUsage?.(record, usage);
+      options?.onAssistantUsage?.(usage);
+    },
+    onCompaction: (info: CompactionInfo) => {
+      record.compactionCount++;
+      deps.onCompact?.(record, info);
+      options?.onCompaction?.(info);
+    },
+    signal: abortController.signal,
+    waitForBackgroundChild: () => deps.waitForBackgroundChild(id, abortController.signal),
+  };
+}
+
+/** Run the resume call and settle the record; `onSettled` is the only per-path step. */
+function runResume(
+  deps: ResumeDeps,
+  record: AgentRecord,
+  prompt: string | undefined,
+  callbacks: ResumeAgentOptions,
+  onSettled: () => void,
+): Promise<string> {
+  if (!record.session) return Promise.resolve("");
+  const session = record.session;
+  const promise = (prompt === undefined
+    ? resumeAgent(session, callbacks)
+    : resumeAgent(session, prompt, callbacks))
+    .then((outcome) => {
+      settleOutcome(record, outcome);
+      onSettled();
+      return outcome.text;
+    })
+    .catch((err) => {
+      failResume(record, err);
+      onSettled();
+      return "";
+    });
+  record.promise = promise;
+  deps.trackRun(promise);
+  return promise;
 }
 
 export async function resumeRecord(
@@ -100,7 +200,7 @@ export async function resumeRecord(
   signal?: AbortSignal,
   options?: ResumeOptions,
 ): Promise<AgentRecord | undefined> {
-  const { registry, pool, unpause, abort, abortOwnedChildren, onComplete, onUsage, onCompact } = deps;
+  const { registry, pool, unpause, abort, abortOwnedChildren, onComplete } = deps;
   const record = registry.agents.get(id);
   if (!record) return undefined;
 
@@ -120,6 +220,7 @@ export async function resumeRecord(
       record.completedAt = undefined;
       if (p !== undefined && !pool.poolHasRoom(p)) {
         record.status = "queued";
+        const releaseStartGate = armStartGate(record);
         pool.queue.push({
           id,
           pool: p,
@@ -128,7 +229,7 @@ export async function resumeRecord(
             record.status = "running";
             gate.open();
           },
-          release: () => {},
+          release: releaseStartGate,
         });
       } else {
         pool.acquireSlot(record);
@@ -192,6 +293,7 @@ export async function resumeRecord(
     if (!pool.armQueuedAbort(record, signal, () => abort(id))) return record;
     const start = () => startResume(deps, id, record, effectivePrompt, signal, options);
     if (occupiesPoolSlot(record) && !pool.poolHasRoom("background")) {
+      const releaseStartGate = armStartGate(record);
       pool.queue.push({
         id,
         pool: "background",
@@ -211,7 +313,7 @@ export async function resumeRecord(
             }
           }
         },
-        release: () => {},
+        release: releaseStartGate,
       });
       deps.onCheckpoint?.(record);
     } else {
@@ -225,59 +327,11 @@ export async function resumeRecord(
   // as a background agent's (a lost one would be reported). It holds no pool
   // slot and is not `blocking`, so no pool count reads it here and ctrl+b cannot
   // hand it off.
-  record.isBackground = false;
-  record.status = "running";
-  record.seenToolCalls = new Set();
-  record.startedAt = Date.now();
-  record.completedAt = undefined;
-  record.result = undefined;
-  record.error = undefined;
-
-  const abortController = new AbortController();
-  record.abortController = abortController;
-  pool.armParentAbort(record, signal, () => abort(id));
-  if (signal?.aborted) abort(id);
-
-  const callbacks = {
-    type: record.type,
-    ...resumeLimit(record, options),
-    onTurnEnd: options?.onTurnEnd,
-    onToolActivity: (activity: ToolActivity) => {
-      countToolUse(record, activity);
-      options?.onToolActivity?.(activity);
-    },
-    onTextDelta: options?.onTextDelta,
-    onAssistantUsage: (usage: LifetimeUsage) => {
-      addUsage(record.lifetimeUsage, usage);
-      addUsage(record.ownUsage, usage);
-      onUsage?.(record, usage);
-      options?.onAssistantUsage?.(usage);
-    },
-    onCompaction: (info: CompactionInfo) => {
-      record.compactionCount++;
-      onCompact?.(record, info);
-      options?.onCompaction?.(info);
-    },
-    signal: abortController.signal,
-    waitForBackgroundChild: () => deps.waitForBackgroundChild?.(id, abortController.signal) ?? Promise.resolve(false),
-  };
-
-  const session = record.session;
-  const promise = (async () => {
-    try {
-      settleOutcome(record, await (effectivePrompt === undefined
-        ? resumeAgent(session, callbacks)
-        : resumeAgent(session, effectivePrompt, callbacks)));
-    } catch (err) {
-      failResume(record, err);
-    } finally {
-      pool.detachParentAbort(record);
-      abortOwnedChildren(id);
-    }
-    return record.result ?? "";
-  })();
-  record.promise = promise;
-  deps.trackRun?.(promise);
+  const callbacks = beginResumeRun(deps, id, record, signal, options, false);
+  const promise = runResume(deps, record, effectivePrompt, callbacks, () => {
+    pool.detachParentAbort(record);
+    abortOwnedChildren(id);
+  });
   await promise;
   consumeTerminalResult(record);
   return record;
@@ -304,31 +358,17 @@ export function startResume(
   record: AgentRecord,
   prompt: string | undefined,
   parentSignal: AbortSignal | undefined,
-  options: ResumeOptions,
+  options?: ResumeOptions,
 ): void {
   if (!record.session) return;
-  const { pool, abort, drainQueue, abortOwnedChildren, onComplete, onStart, onUsage, onCompact, onCheckpoint } = deps;
+  const { pool, abortOwnedChildren, onComplete, onStart, onCheckpoint } = deps;
 
-  record.status = "running";
-  record.seenToolCalls = new Set();
-  record.startedAt = Date.now();
-  if (occupiesPoolSlot(record)) {
-    record.chargedPool = "background";
-    pool.acquireSlot(record);
-  }
-  try { onStart?.(record); } catch (err) {
-    console.error("[pi-subagents-hub] resume start callback failed:", err);
-  }
-
-  const abortController = new AbortController();
-  record.abortController = abortController;
-  pool.armParentAbort(record, parentSignal, () => abort(id));
-  if (parentSignal?.aborted) abort(id);
-
-  try { options.onStarted?.(); } catch { /* ignore */ }
-  // After onStarted: the wireNewRun hook has created the run's output transcript,
-  // so the checkpoint carries its path.
-  onCheckpoint?.(record);
+  const callbacks = beginResumeRun(deps, id, record, parentSignal, options, true, {
+    acquireSlot: true,
+    onStart: onStart ? () => onStart(record) : undefined,
+    onStarted: options?.onStarted,
+    onCheckpoint: onCheckpoint ? () => onCheckpoint(record) : undefined,
+  });
 
   const settle = () => {
     pool.detachParentAbort(record);
@@ -339,48 +379,9 @@ export function startResume(
     try { onComplete?.(record); } catch (err) {
       console.error("[pi-subagents-hub] resume completion callback failed:", err);
     } finally {
-      drainQueue();
+      deps.drainQueue();
     }
   };
 
-  const resumeOptions = {
-    type: record.type,
-    ...resumeLimit(record, options),
-    onTurnEnd: options.onTurnEnd,
-    onToolActivity: (activity: ToolActivity) => {
-      countToolUse(record, activity);
-      options.onToolActivity?.(activity);
-    },
-    onTextDelta: options.onTextDelta,
-    onAssistantUsage: (usage: LifetimeUsage) => {
-      addUsage(record.lifetimeUsage, usage);
-      addUsage(record.ownUsage, usage);
-      onUsage?.(record, usage);
-      options.onAssistantUsage?.(usage);
-    },
-    onCompaction: (info: CompactionInfo) => {
-      record.compactionCount++;
-      onCompact?.(record, info);
-      options.onCompaction?.(info);
-    },
-    signal: abortController.signal,
-    waitForBackgroundChild: () => deps.waitForBackgroundChild?.(id, abortController.signal) ?? Promise.resolve(false),
-  };
-
-  const promise = (prompt === undefined
-    ? resumeAgent(record.session, resumeOptions)
-    : resumeAgent(record.session, prompt, resumeOptions))
-    .then((outcome) => {
-      settleOutcome(record, outcome);
-      settle();
-      return outcome.text;
-    })
-    .catch((err) => {
-      failResume(record, err);
-      settle();
-      return "";
-    });
-
-  record.promise = promise;
-  deps.trackRun?.(promise);
+  runResume(deps, record, prompt, callbacks, settle);
 }

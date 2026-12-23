@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest";
-import { createActivityTracker, renderRunningAgentStatus } from "../src/index.js";
+import { createActivityTracker, renderRunningAgentStatus } from "../src/entry/renderers.js";
 import { type ActiveToolCall, AgentWidget, describeActivity, fgPreservingNestedStyles, formatCost, formatSessionTokens } from "../src/ui/agent-widget.js";
 
 describe("formatSessionTokens", () => {
@@ -239,62 +239,14 @@ describe("formatCost", () => {
   });
 });
 
-describe("AgentWidget model display", () => {
-  const theme = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
-  const tui = { terminal: { columns: 200, rows: 40 } };
-
-  function renderLines(over: Record<string, unknown> = {}, showModel = true): string {
-    const record = {
-      id: "bg",
-      type: "general-purpose",
-      description: "background",
-      status: "running",
-      toolUses: 0,
-      startedAt: Date.now(),
-      lifetimeUsage: { input: 100, output: 0, cacheWrite: 0 },
-      ownUsage: { input: 100, output: 0, cacheWrite: 0 },
-      invocation: { modelName: "sonnet 4.6", thinking: "high" },
-      ...over,
-    };
-    const manager = { listAgents: () => [record] };
-    const widget = new AgentWidget(
-      manager as any,
-      new Map(),
-      () => false,
-      () => showModel,
-      () => "pi",
-    );
-    return widget.renderWidget(tui, theme).join("\n");
-  }
-
-  it("names the model and thinking on a running row under showModel", () => {
-    const on = renderLines();
-    // Bare level, not "thinking: high" — the label is dropped on this surface.
-    expect(on).toContain("sonnet 4.6 · high");
-    expect(on).not.toContain("thinking:");
-  });
-
-  it("renders the row without model or level when showModel is off", () => {
-    const off = renderLines({}, false);
-    expect(off).not.toContain("sonnet 4.6");
-    expect(off).not.toContain("high");
-  });
-
-  it("keeps the (asked X) annotation on both values", () => {
-    const out = renderLines({ invocation: { modelName: "haiku 4.5", thinking: "high", requestedThinking: "max" } });
-    // Label stripped, but the "(asked max)" annotation survives the strip.
-    expect(out).toContain("haiku 4.5 · high (asked max)");
-  });
-});
-
 describe("AgentWidget status bar", () => {
   const theme = {
     fg: (c: string, s: string) => `<${c}>${s}</${c}>`,
     bold: (s: string) => s,
   };
 
-  it("formats status bar with themed accent icon and dim label in Pi style", () => {
-    const runningAgent = {
+  function runningAgent() {
+    return {
       id: "agent-1",
       type: "general-purpose",
       description: "running worker",
@@ -302,105 +254,87 @@ describe("AgentWidget status bar", () => {
       toolUses: 0,
       startedAt: Date.now(),
     };
+  }
+
+  it("formats status bar with themed accent icon and dim label in Pi style", () => {
     const widget = new AgentWidget(
-      { listAgents: () => [runningAgent] } as any,
-      new Map(),
-      () => false,
-      () => false,
+      { listAgents: () => [runningAgent()] } as any,
       () => "pi",
     );
     let statusText: string | undefined;
     widget.setUICtx({
       theme,
       setStatus: (_k, text) => { statusText = text; },
-      setWidget: () => {},
     });
     widget.update();
     expect(statusText).toBe("<accent>⠋</accent> <dim>1 running agent</dim>");
   });
 
   it("formats status bar as plain text in Claude style even with theme", () => {
-    const runningAgent = {
-      id: "agent-1",
-      type: "general-purpose",
-      description: "running worker",
-      status: "running" as const,
-      toolUses: 0,
-      startedAt: Date.now(),
-    };
     const widget = new AgentWidget(
-      { listAgents: () => [runningAgent] } as any,
-      new Map(),
-      () => false,
-      () => false,
+      { listAgents: () => [runningAgent()] } as any,
       () => "claude",
     );
     let statusText: string | undefined;
     widget.setUICtx({
       theme,
       setStatus: (_k, text) => { statusText = text; },
-      setWidget: () => {},
     });
     widget.update();
     expect(statusText).toBe("1 running agent");
   });
 
   it("formats status bar as plain text when no theme is present on UICtx", () => {
-    const runningAgent = {
-      id: "agent-1",
-      type: "general-purpose",
-      description: "running worker",
-      status: "running" as const,
-      toolUses: 0,
-      startedAt: Date.now(),
-    };
     const widget = new AgentWidget(
-      { listAgents: () => [runningAgent] } as any,
-      new Map(),
-      () => false,
-      () => false,
+      { listAgents: () => [runningAgent()] } as any,
       () => "pi",
     );
     let statusText: string | undefined;
     widget.setUICtx({
       setStatus: (_k, text) => { statusText = text; },
-      setWidget: () => {},
     });
     widget.update();
     expect(statusText).toBe("1 running agent");
   });
 
   it("clears status bar when all agents finish and clear", () => {
-    const agent = {
-      id: "agent-1",
-      type: "general-purpose",
-      description: "worker",
-      status: "running" as const,
-      toolUses: 0,
-      startedAt: Date.now(),
-    };
+    const agent = runningAgent();
     const widget = new AgentWidget(
       { listAgents: () => [agent] } as any,
-      new Map(),
-      () => false,
-      () => false,
       () => "pi",
     );
     let statusText: string | undefined;
     widget.setUICtx({
       theme,
       setStatus: (_k, text) => { statusText = text; },
-      setWidget: () => {},
     });
     widget.update();
     expect(statusText).toBeDefined();
 
     agent.status = "completed" as any;
-    widget.markFinished(agent.id);
-    widget.onTurnStart();
-    widget.onTurnStart();
     widget.update();
     expect(statusText).toBeUndefined();
   });
-});
 
+  it("calls setStatus only when the bar text changes", () => {
+    const queued = { ...runningAgent(), status: "queued" as const };
+    const widget = new AgentWidget(
+      { listAgents: () => [queued] } as any,
+      () => "pi",
+    );
+    const calls: Array<string | undefined> = [];
+    widget.setUICtx({
+      theme,
+      setStatus: (_k, text) => { calls.push(text); },
+    });
+    widget.update();
+    widget.update();
+    widget.update();
+    expect(calls).toEqual(["<muted>◦</muted> <dim>1 queued agent</dim>"]);
+
+    queued.status = "completed" as any;
+    widget.update();
+    widget.update();
+    expect(calls).toEqual(["<muted>◦</muted> <dim>1 queued agent</dim>", undefined]);
+  });
+});

@@ -25,7 +25,6 @@ export class ConcurrencyPool {
 
   setMaxConcurrent(n: number): void {
     this.maxConcurrent = Math.max(1, n);
-    this.drainQueue();
   }
 
   getMaxConcurrent(): number {
@@ -34,7 +33,6 @@ export class ConcurrencyPool {
 
   setMaxConcurrentForeground(n: number): void {
     this.maxConcurrentForeground = Math.max(0, n);
-    this.drainQueue();
   }
 
   getMaxConcurrentForeground(): number {
@@ -70,17 +68,15 @@ export class ConcurrencyPool {
     this.chargePool(record.chargedPool, -1);
   }
 
-  armQueuedAbort(record: AgentRecord | undefined, signal: AbortSignal | undefined, onAbortRecord: () => void): boolean {
+  armQueuedAbort(record: AgentRecord, signal: AbortSignal | undefined, onAbortRecord: () => void): boolean {
     if (signal === undefined) return true;
     if (signal.aborted) {
-      if (record) {
-        record.status = "stopped";
-        record.completedAt = Date.now();
-        if (!record.promise) record.resultConsumed = true;
-      }
+      record.status = "stopped";
+      record.completedAt = Date.now();
+      if (!record.promise) record.resultConsumed = true;
       return false;
     }
-    if (record) this.armParentAbort(record, signal, onAbortRecord);
+    this.armParentAbort(record, signal, onAbortRecord);
     return true;
   }
 

@@ -27,7 +27,7 @@ import { resumeAgent, runAgent } from "../src/agent-runner.js";
 import { registerAgents } from "../src/agent-types.js";
 import type { AgentActivity } from "../src/ui/agent-widget.js";
 import { buildAgentLogLines } from "../src/ui/hub/hub-log-view.js";
-import { runAgentLive, runAgentTail } from "../src/ui/hub/hub-panes.js";
+import { buildActivityLines, runAgentLive, runAgentTail } from "../src/ui/hub/hub-panes.js";
 import { createWorkflowHost } from "../src/workflow/host.js";
 import type { WorkflowSpawnRequest } from "../src/workflow/runtime.js";
 import { ctx } from "./helpers/boot-extension.js";
@@ -273,5 +273,52 @@ describe("runAgentLive", () => {
 
     expect(live).toEqual({ turns: 3, tail: "working" });
     expect(Object.keys(live!)).toEqual(["turns", "tail"]);
+  });
+
+  it("resolves the record from the render's snapshot map instead of listing agents per row", () => {
+    const listAgents = vi.fn(() => {
+      throw new Error("listAgents must not be called when a snapshot map is passed");
+    });
+    const host = {
+      deps: { manager: { listAgents }, agentActivity: new Map<string, AgentActivity>() },
+    };
+    const records = new Map<string, any>([["a1", { id: "a1", session: { messages: [] } }]]);
+    const live = runAgentLive(
+      host as any,
+      { type: "workflow_agent", index: 0, label: "w", state: "start", recordId: "a1" },
+      "running",
+      records,
+    );
+
+    expect(listAgents).not.toHaveBeenCalled();
+    expect(live?.tail).toBe("thinking…");
+  });
+});
+
+describe("buildActivityLines", () => {
+  it("orders mixed entries transitively and marks the selected row", () => {
+    const th = { fg: (_c: string, s: string) => s, bold: (s: string) => s };
+    const agent = (id: string, status: string, startedAt: number) => ({
+      kind: "agent" as const,
+      record: { id, alias: id, type: "general-purpose", description: id, status, startedAt } as any,
+    });
+    const items = [
+      {
+        kind: "workflow" as const,
+        workflow: { id: "wf1", name: "run", status: "running", doneCount: 0, totalCount: 1, startedAt: 5, tokens: 0 },
+      },
+      agent("done", "completed", 1),
+      agent("busy", "running", 3),
+    ];
+
+    const rows = buildActivityLines(10, items, new Map(), th, "done")
+      .map(row => row.cells.map(cell => cell.text).join(""));
+
+    // Agents before workflows, then active before settled, then start time.
+    expect(rows[0]).toContain("busy");
+    expect(rows[1]).toContain("done");
+    expect(rows[2]).toContain("workflow run");
+    expect(rows[0].startsWith("  ")).toBe(true);
+    expect(rows[1].startsWith("❯ ")).toBe(true);
   });
 });

@@ -17,6 +17,7 @@ import { MainTurnLock, withMainTurnLock } from "../main-turn-lock.js";
 import { getOutputTranscriptDefault } from "../output-file.js";
 import {
   type PausedAgentEntry,
+  type PausedRespawnSpec,
   type PausedWorkflowEntry,
   PauseStore,
   resolvePauseManifestPath,
@@ -24,7 +25,7 @@ import {
 } from "../pause-store.js";
 import { continueSessionBare, finalReportFromSessionFile } from "../session-continue.js";
 import { shadowToolsFactory } from "../shadow-tools.js";
-import type { AgentRecord, AgentTombstone } from "../types.js";
+import type { AgentRecord, AgentTombstone, SubagentType } from "../types.js";
 import type { AgentActivity } from "../ui/agent-widget.js";
 import { saveWorkflowRun } from "../workflow/entry.js";
 import { pauseWorkflowTask, resumeWorkflowTask, type WorkflowTask } from "../workflow/task.js";
@@ -239,7 +240,8 @@ export function syncPauseManifest(
     const sessionId = ctx.sessionManager?.getSessionId?.();
     if (!sessionId) return;
     const store = new PauseStore(resolvePauseStorePath(ctx.cwd, sessionId));
-    const previous = new Map(store.list().map(e => [e.id, e.pausedAt]));
+    const before = store.snapshot();
+    const previous = new Map(before.entries.map(e => [e.id, e.pausedAt]));
     const allAgents = manager.listAgents();
     const topPaused = allAgents
       .filter(isTopLevelAgent)
@@ -263,7 +265,7 @@ export function syncPauseManifest(
       if (!present.has(id)) entries.push(current);
     }
     if (workflowTasks !== undefined) {
-      const prevWf = new Map(store.listWorkflows().map(w => [w.id, w.pausedAt]));
+      const prevWf = new Map(before.workflows.map(w => [w.id, w.pausedAt]));
       const workflows: PausedWorkflowEntry[] = [...workflowTasks.values()]
         .filter(t => t.status === "paused" && t.journalPath !== undefined)
         .map(t => ({
@@ -281,6 +283,20 @@ export function syncPauseManifest(
   } catch {
     // Manifest write failed — in-session pause/resume still works.
   }
+}
+
+/** A parked record with no session file: `/continue` re-runs it from scratch, or quitting loses it. */
+function parkLoss(record: AgentRecord, park: ParkGateController): "ephemeral" | "lost" | undefined {
+  if (record.sessionFile) return undefined;
+  return park.respawnSpecFor(record) ? "ephemeral" : "lost";
+}
+
+/** The two no-session lines every pause summary shares, when they apply. */
+function lossSummary(ephemeral: number, lost: number): string[] {
+  const parts: string[] = [];
+  if (ephemeral > 0) parts.push(`${ephemeral} with no session — /continue re-runs ${ephemeral === 1 ? "it" : "them"} from scratch`);
+  if (lost > 0) parts.push(`${lost} without a persisted session — quitting loses ${lost === 1 ? "it" : "them"}`);
+  return parts;
 }
 
 export async function pauseAllCommand(
@@ -331,18 +347,16 @@ export async function pauseAllCommand(
       // is re-run from scratch by /continue, and one with neither a session nor
       // a respawn recipe is gone on quit. The arm parks it now, so the landing
       // walk no longer sees it — the warning has to be given here.
-      if (!record.sessionFile) {
-        if (park.respawnSpecFor(record)) ephemeral++;
-        else lost++;
-      }
+      const loss = parkLoss(record, park);
+      if (loss === "ephemeral") ephemeral++;
+      else if (loss === "lost") lost++;
     }
     syncPauseManifest(ctx, park, manager, workflowTasks);
     deps.widget?.update();
     deps.fleet?.update();
     const armParts: string[] = [];
     if (parked > 0) armParts.push(`Parked ${parked} agent${parked === 1 ? "" : "s"}`);
-    if (ephemeral > 0) armParts.push(`${ephemeral} with no session — /continue re-runs ${ephemeral === 1 ? "it" : "them"} from scratch`);
-    if (lost > 0) armParts.push(`${lost} without a persisted session — quitting loses ${lost === 1 ? "it" : "them"}`);
+    armParts.push(...lossSummary(ephemeral, lost));
     if (refused.length > 0) armParts.push(`skipped ${refused.join(", ")}`);
     armParts.push("the main turn parks at its next boundary — /pause again to cancel");
     const armed = armParts.join("; ");
@@ -370,10 +384,9 @@ export async function pauseAllCommand(
       continue;
     }
     paused++;
-    if (!record.sessionFile) {
-      if (park.respawnSpecFor(record)) ephemeral++;
-      else lost++;
-    }
+    const loss = parkLoss(record, park);
+    if (loss === "ephemeral") ephemeral++;
+    else if (loss === "lost") lost++;
   }
   let pausedWorkflows = 0;
   for (const task of activeWorkflows) {
@@ -389,8 +402,7 @@ export async function pauseAllCommand(
   if (paused > 0) parts.push(`Paused ${paused} agent${paused === 1 ? "" : "s"}`);
   if (pausedWorkflows > 0) parts.push(`Paused ${pausedWorkflows} workflow run${pausedWorkflows === 1 ? "" : "s"}`);
   if (captured > 0) parts.push(`Captured ${captured} completed result${captured === 1 ? "" : "s"} for /continue`);
-  if (ephemeral > 0) parts.push(`${ephemeral} with no session — /continue re-runs ${ephemeral === 1 ? "it" : "them"} from scratch`);
-  if (lost > 0) parts.push(`${lost} without a persisted session — quitting loses ${lost === 1 ? "it" : "them"}`);
+  parts.push(...lossSummary(ephemeral, lost));
   if (refused.length > 0) parts.push(`skipped ${refused.join(", ")}`);
   ctx.ui.notify(parts.join("; ") + ".", "info");
 }
@@ -444,6 +456,52 @@ function nestedLaunchOptions(entry: PausedAgentEntry, target: NestedReviveTarget
   };
 }
 
+/** Why a re-run from a respawn recipe did not start. */
+type RespawnFailure =
+  | { kind: "type" }
+  | { kind: "model"; reason: string }
+  | { kind: "spawn"; reason: string };
+
+/**
+ * Re-run a parked entry from its respawn recipe under `launch`: reload the
+ * agent files, dispatch the type (a fallback is not a re-run of this agent),
+ * resolve the saved model, spawn, and wait for startup. Both the nested and
+ * the top-level shape go through here; the caller owns the user-facing words.
+ */
+async function respawnFromRecipe(
+  ctx: ExtensionContext,
+  type: SubagentType,
+  respawn: PausedRespawnSpec,
+  launch: Record<string, unknown>,
+  deps: PauseContinueDeps,
+  onSpawnedId: (id: string) => void,
+): Promise<{ ok: true; id: string } | { ok: false; failure: RespawnFailure }> {
+  deps.reloadCustomAgents();
+  const dispatch = resolveSpawnType(type);
+  if (!dispatch.ok || dispatch.fellBackFrom !== undefined) return { ok: false, failure: { kind: "type" } };
+  let model: unknown;
+  if (respawn.model !== undefined) {
+    const resolved = deps.resolveModel(respawn.model, ctx.modelRegistry);
+    if (typeof resolved === "string") return { ok: false, failure: { kind: "model", reason: resolved } };
+    model = resolved;
+  }
+  try {
+    const id = deps.spawnResolved(deps.pi, ctx, dispatch.type, respawn.prompt, {
+      ...launch,
+      ...(model !== undefined ? { model } : {}),
+      ...(respawn.thinking !== undefined ? { thinkingLevel: respawn.thinking } : {}),
+      ...(respawn.maxTurns !== undefined ? { maxTurns: respawn.maxTurns } : {}),
+      ...(respawn.isolated !== undefined ? { isolated: respawn.isolated } : {}),
+      ...(respawn.inheritContext !== undefined ? { inheritContext: respawn.inheritContext } : {}),
+    });
+    onSpawnedId(id);
+    await deps.manager.awaitStartup(id);
+    return { ok: true, id };
+  } catch (err) {
+    return { ok: false, failure: { kind: "spawn", reason: err instanceof Error ? err.message : String(err) } };
+  }
+}
+
 /** A nested entry with no transcript left can only be re-run from its prompt. */
 async function respawnNestedEntry(
   ctx: ExtensionContext,
@@ -454,30 +512,10 @@ async function respawnNestedEntry(
 ): Promise<"respawned" | "failed"> {
   const respawn = entry.respawn;
   if (!respawn) return "failed";
-  deps.reloadCustomAgents();
-  const dispatch = resolveSpawnType(entry.type);
-  if (!dispatch.ok || dispatch.fellBackFrom !== undefined) return "failed";
-  let model: unknown;
-  if (respawn.model !== undefined) {
-    const resolved = deps.resolveModel(respawn.model, ctx.modelRegistry);
-    if (typeof resolved === "string") return "failed";
-    model = resolved;
-  }
-  try {
-    const id = deps.spawnResolved(deps.pi, ctx, dispatch.type, respawn.prompt, {
-      ...nestedLaunchOptions(entry, target),
-      ...(model !== undefined ? { model } : {}),
-      ...(respawn.thinking !== undefined ? { thinkingLevel: respawn.thinking } : {}),
-      ...(respawn.maxTurns !== undefined ? { maxTurns: respawn.maxTurns } : {}),
-      ...(respawn.isolated !== undefined ? { isolated: respawn.isolated } : {}),
-      ...(respawn.inheritContext !== undefined ? { inheritContext: respawn.inheritContext } : {}),
-    });
-    parentIdMap?.set(entry.id, id);
-    await deps.manager.awaitStartup(id);
-    return "respawned";
-  } catch {
-    return "failed";
-  }
+  const result = await respawnFromRecipe(
+    ctx, entry.type, respawn, nestedLaunchOptions(entry, target), deps, (id) => parentIdMap?.set(entry.id, id),
+  );
+  return result.ok ? "respawned" : "failed";
 }
 
 /** Reopen a nested entry's saved transcript under its parent. */
@@ -546,8 +584,7 @@ export async function continuePausedEntry(
     sessionFile: entry.sessionFile,
     completedAt: Date.now(),
   };
-  return (await reviveTombstoneWithId(ctx, tombstone, undefined, "Continuing", deps, undefined, id => parentIdMap?.set(entry.id, id)))
-    ? "resumed"
+  return (await reviveTombstone(ctx, tombstone, undefined, "Continuing", deps, undefined, (id) => parentIdMap?.set(entry.id, id))) ? "resumed"
     : "failed";
 }
 
@@ -557,47 +594,28 @@ export async function respawnPausedEntry(
   deps: PauseContinueDeps,
   onSpawnedId?: (id: string) => void,
 ): Promise<boolean> {
-  const { pi, manager, spawnResolved, reloadCustomAgents, resolveModel } = deps;
   const respawn = entry.respawn;
   const target = `@${entry.alias ?? entry.handle ?? entry.id}`;
   if (!respawn) return false;
-  reloadCustomAgents();
-  const dispatch = resolveSpawnType(entry.type);
-  if (!dispatch.ok || dispatch.fellBackFrom !== undefined) {
-    ctx.ui.notify(`Could not re-run ${target} — the ${entry.type} agent is no longer available.`, "warning");
-    return false;
-  }
-  let model: unknown;
-  if (respawn.model !== undefined) {
-    const resolved = resolveModel(respawn.model, ctx.modelRegistry);
-    if (typeof resolved === "string") {
-      ctx.ui.notify(`Could not re-run ${target} — ${resolved}`, "warning");
-      return false;
-    }
-    model = resolved;
-  }
-  try {
-    const id = spawnResolved(pi, ctx, dispatch.type, respawn.prompt, {
-      description: entry.description,
-      reclaim: { handle: entry.handle ?? entry.id, alias: entry.alias },
-      isBackground: true,
-      ...(model !== undefined ? { model } : {}),
-      ...(respawn.thinking !== undefined ? { thinkingLevel: respawn.thinking } : {}),
-      ...(respawn.maxTurns !== undefined ? { maxTurns: respawn.maxTurns } : {}),
-      ...(respawn.isolated !== undefined ? { isolated: respawn.isolated } : {}),
-      ...(respawn.inheritContext !== undefined ? { inheritContext: respawn.inheritContext } : {}),
-    });
-    onSpawnedId?.(id);
-    await manager.awaitStartup(id);
+  const result = await respawnFromRecipe(ctx, entry.type, respawn, {
+    description: entry.description,
+    reclaim: { handle: entry.handle ?? entry.id, alias: entry.alias },
+    isBackground: true,
+  }, deps, (id) => onSpawnedId?.(id));
+  if (result.ok) {
     ctx.ui.notify(`Re-running ${target} from scratch — the earlier transcript and tool state are gone.`, "info");
     return true;
-  } catch (err) {
-    ctx.ui.notify(
-      `Could not re-run ${target}: ${err instanceof Error ? err.message : String(err)}`,
-      "warning",
-    );
-    return false;
   }
+  const failure = result.failure;
+  ctx.ui.notify(
+    failure.kind === "type"
+      ? `Could not re-run ${target} — the ${entry.type} agent is no longer available.`
+      : failure.kind === "model"
+        ? `Could not re-run ${target} — ${failure.reason}`
+        : `Could not re-run ${target}: ${failure.reason}`,
+    "warning",
+  );
+  return false;
 }
 
 export async function continuePausedCommand(
@@ -618,9 +636,7 @@ export async function continuePausedCommand(
     park.armedPaused = [];
   }
   const store = new PauseStore(resolvePauseManifestPath(ctx.cwd, sessionId));
-  const entries = store.list();
-  const mainTurn = store.getMainTurn();
-  const workflowEntries = store.listWorkflows();
+  const { entries, mainTurn, workflows: workflowEntries } = store.snapshot();
   const livePausedWorkflows = deps.workflowTasks
     ? [...deps.workflowTasks.values()].filter(t => t.status === "paused")
     : [];
@@ -637,6 +653,9 @@ export async function continuePausedCommand(
 
   const deliverable: PausedAgentEntry[] = [];
   const revivable: PausedAgentEntry[] = [];
+  // The report each probed session file ends on, so the delivery loop prints it
+  // without reading the file a second time.
+  const fileReports = new Map<string, string>();
   for (const entry of entries) {
     if (entry.parentAgentId !== undefined) {
       revivable.push(entry);
@@ -650,9 +669,13 @@ export async function continuePausedCommand(
       deliverable.push(entry);
       continue;
     }
-    if (!manager.getRecord(entry.id) && entry.sessionFile !== undefined && finalReportFromSessionFile(entry.sessionFile, { quiet: true }) !== undefined) {
-      deliverable.push(entry);
-      continue;
+    if (!manager.getRecord(entry.id) && entry.sessionFile !== undefined) {
+      const report = finalReportFromSessionFile(entry.sessionFile, { quiet: true });
+      if (report !== undefined) {
+        fileReports.set(entry.id, report);
+        deliverable.push(entry);
+        continue;
+      }
     }
     revivable.push(entry);
   }
@@ -666,7 +689,7 @@ export async function continuePausedCommand(
       ? (live.result ?? live.error ?? "")
       : entry.sessionFile === undefined
         ? undefined
-        : finalReportFromSessionFile(entry.sessionFile);
+        : fileReports.get(entry.id) ?? finalReportFromSessionFile(entry.sessionFile);
     if (!live && report === undefined) {
       undelivered.push(entry);
       continue;
@@ -987,7 +1010,7 @@ export async function continueParkedMainTurn(
   }
 }
 
-async function reviveTombstoneWithId(
+export async function reviveTombstone(
   ctx: ExtensionContext,
   entry: AgentTombstone,
   prompt: string | undefined,
@@ -1030,15 +1053,4 @@ async function reviveTombstoneWithId(
     );
     return false;
   }
-}
-
-export async function reviveTombstone(
-  ctx: ExtensionContext,
-  entry: AgentTombstone,
-  prompt: string | undefined,
-  verb: string,
-  deps: PauseContinueDeps,
-  targetName?: string,
-): Promise<boolean> {
-  return reviveTombstoneWithId(ctx, entry, prompt, verb, deps, targetName);
 }

@@ -291,7 +291,7 @@ describe("AgentManager — pause / unpause", () => {
     expect(manager.pause(b)).toBe(true);
     // A park-only record holds no queue entry for the message to ride, so the
     // failed unpause must leave the record exactly as it found it.
-    manager.pausedQueued.delete(b);
+    (manager as any).pool.pausedQueued.delete(b);
     expect(manager.unpause(b, "steer me")).toBe(false);
     expect(manager.getRecord(b)!.pendingSteers).toBeUndefined();
     a.release(runResult({ responseText: "a-done" }));
@@ -461,7 +461,7 @@ describe("AgentManager — pause / unpause", () => {
   }
 
   /** The ids in the manager's own queue, as the tests observe queue position. */
-  const queuedIds = () => (manager as any).queue.map((e: { id: string }) => e.id) as string[];
+  const queuedIds = () => (manager as any).pool.queue.map((e: { id: string }) => e.id) as string[];
 
   describe("pause() hands the slot back, resume() re-takes it", () => {
     it("pause() frees the slot a queued agent is waiting for", async () => {
@@ -477,7 +477,7 @@ describe("AgentManager — pause / unpause", () => {
       // park, and since paused records are exempt from cleanup() — forever.
       expect(manager.getRecord(b)!.status).toBe("running");
       expect(vi.mocked(runAgent).mock.calls.at(-1)![2]).toBe("b");
-      expect((manager as any).runningBackground).toBe(1);
+      expect((manager as any).pool.runningBackground).toBe(1);
 
       releases.get("a")!(runResult({ aborted: true }));
       await manager.getRecord(a)!.promise;
@@ -699,7 +699,7 @@ describe("AgentManager — pause / unpause", () => {
       // The reopen entry dies with the resume that queued it — only a spawn
       // that never started has something for unpause() to replay.
       expect(queuedIds()).not.toContain(a);
-      expect((manager as any).pausedQueued.has(a)).toBe(false);
+      expect((manager as any).pool.pausedQueued.has(a)).toBe(false);
       expect(gateOf(a)?.closed).toBe(true);
 
       releases.get("b")!(runResult());

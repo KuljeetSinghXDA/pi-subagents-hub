@@ -1,4 +1,5 @@
-function errorCode(error: unknown): string | undefined {
+/** The Node error code of `error`, when it carries one. */
+export function errorCode(error: unknown): string | undefined {
   return error instanceof Error && "code" in error && typeof error.code === "string"
     ? error.code
     : undefined;

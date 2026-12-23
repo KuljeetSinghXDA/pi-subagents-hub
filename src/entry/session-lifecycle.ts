@@ -7,7 +7,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import type { AgentManager } from "../agent-manager.js";
-import { latestAgentRecordEntries } from "../agent-record-entry.js";
+import { findLatestAgentRecordEntryById, latestAgentRecordEntries } from "../agent-record-entry.js";
 import type { ParkGateController } from "../commands/pause-state.js";
 import type { CompletionOutbox } from "../completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "../cross-extension-rpc.js";
@@ -33,8 +33,9 @@ import { buildLostWorkNotice } from "./lost-work.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
-/** Stateful services and registries coordinated during session lifecycle. */
-export interface AgentLifecycleState {
+/** The agents, registries and callbacks the session lifecycle coordinates. One contract, built once in index.ts. */
+export interface LifecycleDeps {
+  // Stateful services and registries.
   manager: AgentManager;
   park: ParkGateController;
   widget: AgentWidget;
@@ -50,10 +51,8 @@ export interface AgentLifecycleState {
   setCurrentCtx: (ctx: ExtensionContext | undefined) => void;
   /** Re-read `subagents.json` for the session that just became active. */
   applySessionSettings: (ctx: ExtensionContext) => void;
-}
 
-/** Lifecycle operations and agent state management actions. */
-export interface AgentLifecycleActions {
+  // Agent state actions.
   reloadCustomAgents: () => void;
   syncPauseManifest: (ctx: ExtensionContext) => void;
   pauseAgentRecord: (rec: AgentRecord) => string | undefined;
@@ -61,10 +60,8 @@ export interface AgentLifecycleActions {
   resumeAgentById: (ctx: ExtensionContext, rec: AgentRecord, prompt?: string) => Promise<boolean>;
   resolveAgentRef: (ref: string) => AgentRecord | undefined;
   spawnTopLevel: (piRef: any, ctxRef: any, type: string, prompt: string, options: any) => string;
-}
 
-/** Dynamic feature flags and extension capability bridges. */
-export interface AgentLifecycleFeatures {
+  // Feature flags and extension capability bridges.
   isSchedulingEnabled: () => boolean;
   isWorkflowsEnabled: () => boolean;
   resolveWorkflowCollisions: (ctx: ExtensionContext) => void;
@@ -76,17 +73,13 @@ export interface AgentLifecycleFeatures {
   onSessionTeardown: (reason: string | undefined, ctx: ExtensionContext | undefined) => void;
 }
 
-/** Unified dependency contract for session lifecycle coordination (composes segregated ISP interfaces). */
-export interface LifecycleDeps extends AgentLifecycleState, AgentLifecycleActions, AgentLifecycleFeatures {}
-
 export function createHandoffWatcher(
   pi: ExtensionAPI,
   manager: AgentManager,
   foregroundHandoffs: Map<string, () => void>,
   widget: AgentWidget,
-  fleetArg: FleetList | (() => FleetList),
+  getFleet: () => FleetList,
 ) {
-  const getFleet = () => (typeof fleetArg === "function" ? fleetArg() : fleetArg);
   let handoffKeyUi: ExtensionContext["ui"] | undefined;
   let unsubHandoffKey: (() => void) | undefined;
 
@@ -148,6 +141,25 @@ export function createHandoffWatcher(
   return { watchHandoffKey, backgroundActionFor, dispose };
 }
 
+/** Bind the scheduler to `ctx`'s session and announce it, or warn and carry on. */
+export function startScheduler(
+  pi: ExtensionAPI,
+  ctx: ExtensionContext,
+  manager: AgentManager,
+  scheduler: SubagentScheduler,
+): void {
+  try {
+    const sessionId = ctx.sessionManager?.getSessionId?.();
+    if (!sessionId) return;
+    const path = resolveStorePath(ctx.cwd, sessionId);
+    const store = new ScheduleStore(path);
+    scheduler.start(pi, ctx, manager, store);
+    pi.events.emit("subagents:scheduler_ready", { sessionId, jobCount: store.list().length });
+  } catch (err) {
+    console.warn("[pi-subagents-hub] Failed to start scheduler:", err);
+  }
+}
+
 export function registerSessionLifecycle(
   pi: ExtensionAPI,
   deps: LifecycleDeps,
@@ -185,19 +197,6 @@ export function registerSessionLifecycle(
   } = deps;
 
   let rpcHandle: RpcHandle | undefined;
-
-  function startScheduler(ctx: ExtensionContext) {
-    try {
-      const sessionId = ctx.sessionManager?.getSessionId?.();
-      if (!sessionId) return;
-      const path = resolveStorePath(ctx.cwd, sessionId);
-      const store = new ScheduleStore(path);
-      scheduler.start(pi, ctx, manager, store);
-      pi.events.emit("subagents:scheduler_ready", { sessionId, jobCount: store.list().length });
-    } catch (err) {
-      console.warn("[pi-subagents-hub] Failed to start scheduler:", err);
-    }
-  }
 
   pi.on("session_start", async (_event, ctx) => {
     setCurrentCtx(ctx);
@@ -249,7 +248,9 @@ export function registerSessionLifecycle(
           getSaved: (id) => {
             const current = getCurrentCtx();
             if (!current) return undefined;
-            const entry = latestAgentRecordEntries(current.sessionManager.getBranch()).find(e => e.id === id);
+            // Newest first with an early return: a poll for an evicted agent
+            // should not walk and index the whole branch each time.
+            const entry = findLatestAgentRecordEntryById(current.sessionManager.getBranch(), id);
             return entry ? savedSubagentInfo(entry) : undefined;
           },
           listAgents: () => manager.listAgents(),
@@ -289,7 +290,7 @@ export function registerSessionLifecycle(
       });
       pi.events.emit("subagents:ready", {});
     }
-    if (isSchedulingEnabled() && !scheduler.isActive()) startScheduler(ctx);
+    if (isSchedulingEnabled() && !scheduler.isActive()) startScheduler(pi, ctx, manager, scheduler);
 
     try {
       const sid = ctx.sessionManager?.getSessionId?.();
@@ -300,9 +301,7 @@ export function registerSessionLifecycle(
             id === sid || SessionManager.findById(ctx.cwd, id, sessionDir) !== undefined);
         }
         const store = new PauseStore(resolvePauseManifestPath(ctx.cwd, sid));
-        const parked = store.list();
-        const workflows = store.listWorkflows();
-        const mainTurn = store.getMainTurn();
+        const { entries: parked, mainTurn, workflows } = store.snapshot();
         const hint: string[] = [];
         if (parked.length > 0) {
           hint.push(`${parked.length} subagent${parked.length === 1 ? "" : "s"} paused here`);
@@ -420,7 +419,6 @@ export function registerSessionLifecycle(
     widget.setUICtx(ctx.ui as UICtx);
     fleet.setUICtx(ctx.ui as unknown as FleetUICtx);
     handoff.watchHandoffKey(ctx.ui);
-    widget.onTurnStart();
   });
 
   pi.on("turn_end", (event) => {

@@ -35,12 +35,12 @@ import { stripTerminalSequences, Text, truncateToWidth, visibleWidth } from "@ea
 import type { WorkflowEntryData } from "../workflow/entry.js";
 import type { WorkflowMeta } from "../workflow/meta.js";
 import {
-  buildPhaseGroups,
+  buildPhaseGroupsFromCollapsed,
   collapse,
   formatElapsed,
   header,
   sizeWarning,
-  stats,
+  statsFromCollapsed,
   type WorkflowAgentEntry,
   type WorkflowEntry,
   type WorkflowRunStatus,
@@ -94,26 +94,6 @@ export const UNICODE_GLYPHS: WorkflowGlyphs = {
   warning: "⚠",
 };
 
-/**
- * The `figures` ASCII tier, for terminals that cannot draw the box set. Every
- * glyph keeps its unicode counterpart's column width so the tree stays aligned
- * either way.
- */
-export const ASCII_GLYPHS: WorkflowGlyphs = {
-  pointer: ">",
-  tick: "√",
-  cross: "×",
-  running: "*",
-  groupTop: ",-",
-  groupMid: "|-",
-  groupBottom: "`-",
-  vertical: "|",
-  branch: "|-",
-  lastBranch: "`-",
-  log: "\\",
-  warning: "!",
-};
-
 /* ------------------------------------------------------------------------- *
  * Lines
  * ------------------------------------------------------------------------- */
@@ -160,12 +140,8 @@ export interface WorkflowCardInput {
   agentCount?: number;
   /** Total tokens for the size warning; summed from the entries when omitted. */
   totalTokens?: number;
-  agentCap?: number;
-  tokenCap?: number;
   now?: number;
   width?: number;
-  /** Swap in the ASCII glyph tier for terminals without unicode. */
-  ascii?: boolean;
   /**
    * Lead with `▸ SubagentWorkflow`.
    *
@@ -192,15 +168,9 @@ export function formatCompactTokens(count: number): string {
  * would just be noise, so it only shows when the run actually has two models in
  * play.
  */
-export function formatModel(
-  entry: WorkflowAgentEntry,
-  opts?: { canonical?: boolean },
-): string | undefined {
+export function formatModel(entry: WorkflowAgentEntry): string | undefined {
   const { fallbackModel, requestedModel } = entry;
-  // `canonical` is for surfaces with the width for `provider/model-id`; the
-  // tight rows take the short label. Chosen here rather than by the caller
-  // swapping fields, which would leave `fallbackModel` in the other spelling.
-  const model = opts?.canonical ? entry.modelId ?? entry.model : entry.model;
+  const model = entry.model;
   const primary = model && fallbackModel && model !== fallbackModel ? `${model}→${fallbackModel}` : model ?? fallbackModel;
   if (primary === undefined) return undefined;
   // Disclosed rather than substituted: a model an agent file pinned over the
@@ -255,10 +225,10 @@ export function agentStatSegments(entry: WorkflowAgentEntry): string[] {
  * The recovered inline mapping — keyed on the raw entry state. `skipped` and
  * `blocked` are not distinguished here; that is the dialog's job.
  */
-function rowGlyph(entry: WorkflowAgentEntry, glyphs: WorkflowGlyphs): WorkflowCardSegment {
-  if (entry.state === "done") return { text: glyphs.tick, color: "success" };
-  if (entry.state === "error") return { text: glyphs.cross, color: "error" };
-  return { text: glyphs.running };
+function rowGlyph(entry: WorkflowAgentEntry): WorkflowCardSegment {
+  if (entry.state === "done") return { text: UNICODE_GLYPHS.tick, color: "success" };
+  if (entry.state === "error") return { text: UNICODE_GLYPHS.cross, color: "error" };
+  return { text: UNICODE_GLYPHS.running };
 }
 
 /* ------------------------------------------------------------------------- *
@@ -287,7 +257,8 @@ export function clampLine(line: WorkflowCardLine, width: number, ellipsis = "…
   return clamped;
 }
 
-const lineWidth = (line: WorkflowCardLine) => line.reduce((sum, s) => sum + visibleWidth(s.text), 0);
+/** Visible width of a styled line, before any theme escape codes are applied. */
+export const lineWidth = (line: WorkflowCardLine) => line.reduce((sum, s) => sum + visibleWidth(s.text), 0);
 
 /**
  * Build the card.
@@ -296,14 +267,15 @@ const lineWidth = (line: WorkflowCardLine) => line.reduce((sum, s) => sum + visi
  * warning — comes from `progress.ts`; what happens here is purely arrangement.
  */
 export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[] {
-  const glyphs = input.ascii ? ASCII_GLYPHS : UNICODE_GLYPHS;
+  const glyphs = UNICODE_GLYPHS;
   const width = Math.max(1, input.width ?? DEFAULT_WIDTH);
   const now = input.now ?? Date.now();
 
-  const groups = buildPhaseGroups(input.progress, input.meta?.phases);
-  const { agents, logs } = collapse(input.progress);
-  const totals = stats(input.progress, input.agentCount ?? 0);
+  const collapsed = collapse(input.progress);
+  const groups = buildPhaseGroupsFromCollapsed(collapsed, input.meta?.phases);
+  const totals = statsFromCollapsed(collapsed, input.agentCount ?? 0);
   const head = header(input.task, input.meta, groups, input.agentCount ?? 0, now);
+  const { agents, logs } = collapsed;
 
   const lines: WorkflowCardLine[] = [];
 
@@ -364,7 +336,7 @@ export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[]
         { text: "  " },
         { text: rail, color: "dim" },
         { text: `${lastAgent ? glyphs.lastBranch : glyphs.branch} `, color: "dim" },
-        rowGlyph(entry, glyphs),
+        rowGlyph(entry),
         { text: " " },
       ];
 
@@ -400,8 +372,6 @@ export function layoutWorkflowCard(input: WorkflowCardInput): WorkflowCardLine[]
     scheduledAgents: Math.max(input.agentCount ?? 0, totals.total),
     startedAgents: totals.started,
     totalTokens,
-    agentCap: input.agentCap,
-    tokenCap: input.tokenCap,
   });
   if (warning) {
     lines.push(
@@ -421,13 +391,33 @@ export function plainWorkflowCardLines(lines: readonly WorkflowCardLine[]): stri
   return lines.map(line => line.map(segment => segment.text).join(""));
 }
 
-/** Apply the theme. Nothing here changes the layout, only its colours. */
-export function styleWorkflowCardLines(lines: readonly WorkflowCardLine[], theme: Theme): string[] {
+/**
+ * Apply the theme. Nothing here changes the layout, only its colours.
+ *
+ * `defaultBg` is the window's background for segments that carry none of their
+ * own — the agent hub's pi-style frame paints every cell with it.
+ */
+export function styleWorkflowCardLines(
+  lines: readonly WorkflowCardLine[],
+  theme: Theme,
+  defaultBg?: WorkflowCardBg,
+): string[] {
   return lines.map(line =>
     line
       .map(segment => {
-        const text = segment.bold ? theme.bold(segment.text) : segment.text;
-        return segment.color ? theme.fg(segment.color, text) : text;
+        let text = segment.bold ? theme.bold(segment.text) : segment.text;
+        if (segment.color) text = theme.fg(segment.color, text);
+        const bg = segment.bg ?? defaultBg;
+        if (bg && theme.bg !== undefined) {
+          text = theme.bg(bg, text);
+          if (theme.getBgAnsi !== undefined) {
+            const bgAnsi = theme.getBgAnsi(bg);
+            if (bgAnsi && text.includes("\x1b[0m")) {
+              text = text.replaceAll("\x1b[0m", `\x1b[0m${bgAnsi}`);
+            }
+          }
+        }
+        return text;
       })
       .join(""),
   );

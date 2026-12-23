@@ -5,11 +5,11 @@
 // one, and the global file otherwise — a settings change must not leave a
 // `.pi` directory in every repo the user happens to be in (#391).
 
-import { existsSync, mkdirSync, readFileSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, readFileSync, type Stats, statSync, writeFileSync } from "node:fs";
 import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
-import { NO_FALLBACK } from "./agent-types.js";
+import { errorCode } from "./process.js";
 import type { AgentMentionMode, CacheRetentionSetting, JoinMode, SessionLayout, UIStyle, ViewerStyle } from "./types.js";
 import { MAX_WORKTREE_TIMEOUT_SECONDS, MIN_WORKTREE_TIMEOUT_SECONDS } from "./worktree.js";
 
@@ -172,8 +172,7 @@ export interface SubagentsSettings {
    *     autocomplete provider delegates everything back to pi's built-in one.
    *
    * Messaging a running agent and resuming a finished one are direct in both
-   * `model` and `direct`. The legacy booleans are still accepted: `true` reads
-   * as `model`, `false` as `off`.
+   * `model` and `direct`.
    */
   agentMentions?: AgentMentionMode;
   /**
@@ -277,12 +276,11 @@ export interface SubagentsSettings {
    * routes those calls to that agent instead; `"none"` disables the fallback so
    * dispatch fails closed with an error naming the available types.
    *
-   * The boolean `false` is accepted as a spelling of `"none"`, because a boolean
-   * would otherwise be dropped as the wrong type and silently leave the
-   * PERMISSIVE default in place while the author believes strict dispatch is on
-   * — the wrong direction to fail for this setting. Every other value is an
-   * agent name, so a mistaken `"off"` fails loudly at dispatch rather than
-   * meaning one thing here and another in the resolver.
+   * The `fallbackSubagent` setting is permissive by default; a type name
+   * routes those calls to that agent instead; `"none"` disables the fallback so
+   * dispatch fails closed with an error naming the available types. Every
+   * other value is an agent name, so a mistaken `"off"` fails loudly at
+   * dispatch rather than meaning one thing here and another in the resolver.
    */
   fallbackSubagent?: string;
   /**
@@ -489,6 +487,10 @@ const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>
 const VALID_UI_STYLES: ReadonlySet<string> = new Set<UIStyle>(["pi", "claude"]);
 const VALID_VIEWER_STYLES: ReadonlySet<string> = new Set<ViewerStyle>(["chat", "compact"]);
 const VALID_AGENT_TOOL_EXPOSURE_MODES: ReadonlySet<string> = new Set<AgentToolExposureMode>(["on", "off"]);
+const VALID_CACHE_RETENTION: ReadonlySet<string> = new Set<CacheRetentionSetting>(["inherit", "none", "short", "long"]);
+const VALID_TOOL_EXPOSURE: ReadonlySet<string> = new Set(["direct", "deferred"]);
+const VALID_WORKFLOW_REFERENCE: ReadonlySet<string> = new Set(["inline", "skill"]);
+const VALID_SESSION_LAYOUT: ReadonlySet<string> = new Set<SessionLayout>(["per-parent", "flat"]);
 
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
@@ -519,6 +521,30 @@ function sanitizePackageGate(val: unknown): boolean | string[] | undefined {
   return val.filter((e): e is string => typeof e === "string").map(e => e.trim()).filter(Boolean);
 }
 
+/** Settings whose value is an integer, for the typed `sanitize` helpers. */
+type IntegerKey = {
+  [K in keyof SubagentsFileSettings]-?: NonNullable<SubagentsFileSettings[K]> extends number ? K : never;
+}[keyof SubagentsFileSettings];
+
+/** Settings whose value is a boolean. */
+type BooleanKey = {
+  [K in keyof SubagentsFileSettings]-?: NonNullable<SubagentsFileSettings[K]> extends boolean ? K : never;
+}[keyof SubagentsFileSettings];
+
+/** Copy an integer setting between `min` and `max` (inclusive); anything else is dropped. */
+function assignInteger(out: SubagentsFileSettings, raw: Record<string, unknown>, key: IntegerKey, min: number, max: number): void {
+  const value = raw[key];
+  if (typeof value === "number" && Number.isInteger(value) && value >= min && value <= max) out[key] = value;
+}
+
+function assignBoolean(out: SubagentsFileSettings, raw: Record<string, unknown>, key: BooleanKey): void {
+  if (typeof raw[key] === "boolean") out[key] = raw[key];
+}
+
+function oneOf<T extends string>(value: unknown, allowed: ReadonlySet<string>): T | undefined {
+  return typeof value === "string" && allowed.has(value) ? (value as T) : undefined;
+}
+
 /** Drop fields that don't match the expected shape. Silent — garbage becomes absent. */
 function sanitize(raw: unknown): SubagentsFileSettings {
   if (!raw || typeof raw !== "object") return {};
@@ -529,138 +555,50 @@ function sanitize(raw: unknown): SubagentsFileSettings {
   ) {
     out.requiredExtensions = [...new Set(r.requiredExtensions.map((entry) => (entry as string).trim()))];
   }
-  if (r.cacheRetention === "inherit" || r.cacheRetention === "none" || r.cacheRetention === "short" || r.cacheRetention === "long") {
-    out.cacheRetention = r.cacheRetention;
-  }
-  if (r.toolExposure === "direct" || r.toolExposure === "deferred") {
-    out.toolExposure = r.toolExposure;
-  }
-  if (
-    Number.isInteger(r.maxConcurrent) &&
-    (r.maxConcurrent as number) >= 1 &&
-    (r.maxConcurrent as number) <= MAX_CONCURRENT_CEILING
-  ) {
-    out.maxConcurrent = r.maxConcurrent as number;
-  }
+  const cacheRetention = oneOf<CacheRetentionSetting>(r.cacheRetention, VALID_CACHE_RETENTION);
+  if (cacheRetention !== undefined) out.cacheRetention = cacheRetention;
+  const toolExposure = oneOf<"direct" | "deferred">(r.toolExposure, VALID_TOOL_EXPOSURE);
+  if (toolExposure !== undefined) out.toolExposure = toolExposure;
+  assignInteger(out, r, "maxConcurrent", 1, MAX_CONCURRENT_CEILING);
   // Floor 0, not 1 like maxConcurrent above: 0 is the documented "unlimited"
   // value and the default, so dropping it would silently be unrepresentable.
-  if (
-    Number.isInteger(r.maxConcurrentForeground) &&
-    (r.maxConcurrentForeground as number) >= 0 &&
-    (r.maxConcurrentForeground as number) <= MAX_CONCURRENT_CEILING
-  ) {
-    out.maxConcurrentForeground = r.maxConcurrentForeground as number;
-  }
+  assignInteger(out, r, "maxConcurrentForeground", 0, MAX_CONCURRENT_CEILING);
   // Floor 0 for the same reason: 0 is the documented "unlimited".
-  if (
-    Number.isInteger(r.maxConcurrentNested) &&
-    (r.maxConcurrentNested as number) >= 0 &&
-    (r.maxConcurrentNested as number) <= MAX_CONCURRENT_CEILING
-  ) {
-    out.maxConcurrentNested = r.maxConcurrentNested as number;
-  }
-  if (
-    Number.isInteger(r.defaultMaxTurns) &&
-    (r.defaultMaxTurns as number) >= 0 &&
-    (r.defaultMaxTurns as number) <= MAX_TURNS_CEILING
-  ) {
-    out.defaultMaxTurns = r.defaultMaxTurns as number;
-  }
-  if (
-    Number.isInteger(r.graceTurns) &&
-    (r.graceTurns as number) >= 1 &&
-    (r.graceTurns as number) <= GRACE_TURNS_CEILING
-  ) {
-    out.graceTurns = r.graceTurns as number;
-  }
-  if (
-    Number.isInteger(r.headlessWaitMinutes) &&
-    (r.headlessWaitMinutes as number) >= 0 &&
-    (r.headlessWaitMinutes as number) <= MAX_HEADLESS_WAIT_MINUTES
-  ) {
-    out.headlessWaitMinutes = r.headlessWaitMinutes as number;
-  }
-  if (
-    Number.isInteger(r.maxSubagentDepth) &&
-    (r.maxSubagentDepth as number) >= 0 &&
-    (r.maxSubagentDepth as number) <= SUBAGENT_DEPTH_CEILING
-  ) {
-    out.maxSubagentDepth = r.maxSubagentDepth as number;
-  }
-  if (typeof r.defaultJoinMode === "string" && VALID_JOIN_MODES.has(r.defaultJoinMode)) {
-    out.defaultJoinMode = r.defaultJoinMode as JoinMode;
-  }
-  if (typeof r.backgroundByDefault === "boolean") {
-    out.backgroundByDefault = r.backgroundByDefault;
-  }
-  if (typeof r.schedulingEnabled === "boolean") {
-    out.schedulingEnabled = r.schedulingEnabled;
-  }
-  if (typeof r.scopeModels === "boolean") {
-    out.scopeModels = r.scopeModels;
-  }
-  if (typeof r.strictAgentFiles === "boolean") {
-    out.strictAgentFiles = r.strictAgentFiles;
-  }
-  if (typeof r.disableDefaultAgents === "boolean") {
-    out.disableDefaultAgents = r.disableDefaultAgents;
-  }
-  if (typeof r.toolDescriptionMode === "string" && VALID_TOOL_DESCRIPTION_MODES.has(r.toolDescriptionMode)) {
-    out.toolDescriptionMode = r.toolDescriptionMode as ToolDescriptionMode;
-  }
-  if (r.workflowReference === "inline" || r.workflowReference === "skill") {
-    out.workflowReference = r.workflowReference;
-  }
-  if (typeof r.agentToolExposure === "string" && VALID_AGENT_TOOL_EXPOSURE_MODES.has(r.agentToolExposure)) {
-    out.agentToolExposure = r.agentToolExposure as AgentToolExposureMode;
-  }
-  if (typeof r.fleetView === "boolean") {
-    out.fleetView = r.fleetView;
-  }
-  // Was a boolean before the `model` mode existed. A hand-written or
-  // previously-written `true` means "on", which is now the default `model`.
-  if (typeof r.agentMentions === "boolean") {
-    out.agentMentions = r.agentMentions ? "model" : "off";
-  } else if (typeof r.agentMentions === "string" && VALID_AGENT_MENTION_MODES.has(r.agentMentions)) {
-    out.agentMentions = r.agentMentions as AgentMentionMode;
-  }
-  if (typeof r.rememberAgents === "boolean") {
-    out.rememberAgents = r.rememberAgents;
-  }
-  if (r.sessionLayout === "per-parent" || r.sessionLayout === "flat") {
-    out.sessionLayout = r.sessionLayout;
-  }
-  if (typeof r.outputTranscript === "boolean") {
-    out.outputTranscript = r.outputTranscript;
-  }
-  if (typeof r.worktreeIsolation === "boolean") {
-    out.worktreeIsolation = r.worktreeIsolation;
-  }
-  if (
-    Number.isInteger(r.worktreeTimeoutSeconds) &&
-    (r.worktreeTimeoutSeconds as number) >= MIN_WORKTREE_TIMEOUT_SECONDS &&
-    (r.worktreeTimeoutSeconds as number) <= MAX_WORKTREE_TIMEOUT_SECONDS
-  ) {
-    out.worktreeTimeoutSeconds = r.worktreeTimeoutSeconds as number;
-  }
-  if (typeof r.reportUsage === "boolean") {
-    out.reportUsage = r.reportUsage;
-  }
-  if (typeof r.showCost === "boolean") {
-    out.showCost = r.showCost;
-  }
-  if (typeof r.showModel === "boolean") {
-    out.showModel = r.showModel;
-  }
-  if (typeof r.uiStyle === "string" && VALID_UI_STYLES.has(r.uiStyle)) {
-    out.uiStyle = r.uiStyle as UIStyle;
-  }
-  if (typeof r.viewerStyle === "string" && VALID_VIEWER_STYLES.has(r.viewerStyle)) {
-    out.viewerStyle = r.viewerStyle as ViewerStyle;
-  }
-  if (typeof r.workflowsEnabled === "boolean") {
-    out.workflowsEnabled = r.workflowsEnabled;
-  }
+  assignInteger(out, r, "maxConcurrentNested", 0, MAX_CONCURRENT_CEILING);
+  assignInteger(out, r, "defaultMaxTurns", 0, MAX_TURNS_CEILING);
+  assignInteger(out, r, "graceTurns", 1, GRACE_TURNS_CEILING);
+  assignInteger(out, r, "headlessWaitMinutes", 0, MAX_HEADLESS_WAIT_MINUTES);
+  assignInteger(out, r, "maxSubagentDepth", 0, SUBAGENT_DEPTH_CEILING);
+  assignInteger(out, r, "worktreeTimeoutSeconds", MIN_WORKTREE_TIMEOUT_SECONDS, MAX_WORKTREE_TIMEOUT_SECONDS);
+  const defaultJoinMode = oneOf<JoinMode>(r.defaultJoinMode, VALID_JOIN_MODES);
+  if (defaultJoinMode !== undefined) out.defaultJoinMode = defaultJoinMode;
+  assignBoolean(out, r, "backgroundByDefault");
+  assignBoolean(out, r, "schedulingEnabled");
+  assignBoolean(out, r, "scopeModels");
+  assignBoolean(out, r, "strictAgentFiles");
+  assignBoolean(out, r, "disableDefaultAgents");
+  const toolDescriptionMode = oneOf<ToolDescriptionMode>(r.toolDescriptionMode, VALID_TOOL_DESCRIPTION_MODES);
+  if (toolDescriptionMode !== undefined) out.toolDescriptionMode = toolDescriptionMode;
+  const workflowReference = oneOf<"inline" | "skill">(r.workflowReference, VALID_WORKFLOW_REFERENCE);
+  if (workflowReference !== undefined) out.workflowReference = workflowReference;
+  const agentToolExposure = oneOf<AgentToolExposureMode>(r.agentToolExposure, VALID_AGENT_TOOL_EXPOSURE_MODES);
+  if (agentToolExposure !== undefined) out.agentToolExposure = agentToolExposure;
+  assignBoolean(out, r, "fleetView");
+  const agentMentions = oneOf<AgentMentionMode>(r.agentMentions, VALID_AGENT_MENTION_MODES);
+  if (agentMentions !== undefined) out.agentMentions = agentMentions;
+  assignBoolean(out, r, "rememberAgents");
+  const sessionLayout = oneOf<SessionLayout>(r.sessionLayout, VALID_SESSION_LAYOUT);
+  if (sessionLayout !== undefined) out.sessionLayout = sessionLayout;
+  assignBoolean(out, r, "outputTranscript");
+  assignBoolean(out, r, "worktreeIsolation");
+  assignBoolean(out, r, "reportUsage");
+  assignBoolean(out, r, "showCost");
+  assignBoolean(out, r, "showModel");
+  const uiStyle = oneOf<UIStyle>(r.uiStyle, VALID_UI_STYLES);
+  if (uiStyle !== undefined) out.uiStyle = uiStyle;
+  const viewerStyle = oneOf<ViewerStyle>(r.viewerStyle, VALID_VIEWER_STYLES);
+  if (viewerStyle !== undefined) out.viewerStyle = viewerStyle;
+  assignBoolean(out, r, "workflowsEnabled");
   const packageAgents = sanitizePackageGate(r.packageAgents);
   if (packageAgents !== undefined) out.packageAgents = packageAgents;
   const packageWorkflows = sanitizePackageGate(r.packageWorkflows);
@@ -673,14 +611,7 @@ function sanitize(raw: unknown): SubagentsFileSettings {
   } else if (typeof r.uncutPromptProviders === "string") {
     out.uncutPromptProviders = r.uncutPromptProviders.trim() ? [r.uncutPromptProviders.trim()] : [];
   }
-  if (r.fallbackSubagent === false) {
-    // The only non-string spelling worth accepting: a boolean would otherwise be
-    // dropped, silently leaving the PERMISSIVE default in place. Every string is
-    // an agent name except the `none` sentinel, which the resolver recognizes —
-    // so a mistaken "off" fails loudly at dispatch instead of meaning something
-    // different here than it does there.
-    out.fallbackSubagent = NO_FALLBACK;
-  } else if (typeof r.fallbackSubagent === "string" && r.fallbackSubagent.trim()) {
+  if (typeof r.fallbackSubagent === "string" && r.fallbackSubagent.trim()) {
     out.fallbackSubagent = r.fallbackSubagent.trim();
   }
   return out;
@@ -696,24 +627,35 @@ function projectPath(cwd: string): string {
 
 /**
  * Read a settings file. Missing file is silent (returns `{}`). A file that
- * exists but can't be parsed emits a warning to stderr so users aren't
+ * exists but can't be read or parsed emits a warning to stderr so users aren't
  * silently reverted to defaults — and still returns `{}` so startup proceeds.
  */
 function readSettingsFile(path: string): SubagentsFileSettings {
-  if (!existsSync(path)) return {};
+  let text: string;
   try {
-    return sanitize(JSON.parse(readFileSync(path, "utf-8")));
+    text = readFileSync(path, "utf-8");
   } catch (err) {
-    const reason = err instanceof Error ? err.message : String(err);
-    console.warn(`[pi-subagents-hub] Ignoring malformed settings at ${path}: ${reason}`);
+    if (errorCode(err) === "ENOENT") return {};
+    warnUnreadableSettings(path, err);
+    return {};
+  }
+  try {
+    return sanitize(JSON.parse(text));
+  } catch (err) {
+    warnUnreadableSettings(path, err);
     return {};
   }
 }
 
+function warnUnreadableSettings(path: string, err: unknown): void {
+  const reason = err instanceof Error ? err.message : String(err);
+  console.warn(`[pi-subagents-hub] Ignoring malformed settings at ${path}: ${reason}`);
+}
+
 /** Load merged settings: global provides defaults, project overrides. */
 export function loadSettings(cwd: string = process.cwd()): SubagentsFileSettings {
-  const global = { ...readSettingsFile(globalPath()) };
-  const project = { ...readSettingsFile(projectPath(cwd)) };
+  const global = readSettingsFile(globalPath());
+  const project = readSettingsFile(projectPath(cwd));
   // Global-only policy surface: never merged into ordinary settings, so neither
   // the menu nor a project file can influence it.
   delete global.requiredExtensions;
@@ -721,13 +663,30 @@ export function loadSettings(cwd: string = process.cwd()): SubagentsFileSettings
   return { ...global, ...project };
 }
 
+/** The last parse of the global file's `requiredExtensions`, keyed on the file's stat. */
+let requiredExtensionsCache: { path: string; mtimeMs: number; size: number; entries: string[] } | undefined;
+
 /**
  * Read the global-only required extension list. Any malformed global file or
  * invalid entry throws: policy enforcement that cannot be proven must stop the
- * spawn rather than silently run without it.
+ * spawn rather than silently run without it. The runner asks on every spawn,
+ * so the parse is memoized on the file's mtime and size — one stat per spawn.
  */
 function readRequiredExtensions(path: string): string[] {
-  if (!existsSync(path)) return [];
+  let stat: Stats;
+  try {
+    stat = statSync(path);
+  } catch (error) {
+    if (errorCode(error) === "ENOENT") {
+      requiredExtensionsCache = undefined;
+      return [];
+    }
+    throw new Error(`Cannot enforce required subagent extensions from ${path}: ${error instanceof Error ? error.message : String(error)}`);
+  }
+  const cached = requiredExtensionsCache;
+  if (cached !== undefined && cached.path === path && cached.mtimeMs === stat.mtimeMs && cached.size === stat.size) {
+    return [...cached.entries];
+  }
   let parsed: unknown;
   try {
     parsed = JSON.parse(readFileSync(path, "utf-8"));
@@ -743,7 +702,9 @@ function readRequiredExtensions(path: string): string[] {
   if (!Array.isArray(value) || value.some((entry) => typeof entry !== "string" || !entry.trim())) {
     throw new Error(`Cannot enforce required subagent extensions: ${path}.requiredExtensions must contain non-empty strings`);
   }
-  return [...new Set(value as string[])];
+  const entries = [...new Set(value as string[])];
+  requiredExtensionsCache = { path, mtimeMs: stat.mtimeMs, size: stat.size, entries };
+  return [...entries];
 }
 
 /** Resolve globally required extension paths relative to the Pi agent directory. */

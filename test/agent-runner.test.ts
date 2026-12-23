@@ -2640,6 +2640,12 @@ describe("agent-runner bare mcp__ entries in tools:", () => {
       .map((c) => c[0]?.toolName)
       .filter((n): n is string => typeof n === "string" && n.startsWith("tools-error:"));
     expect(errors).toEqual([expect.stringContaining("mcp__srv__keep")]);
+    // A diagnostic is a one-shot warning, never an "end" that countToolUse
+    // would add to record.toolUses as a phantom tool call.
+    expect(onToolActivity).toHaveBeenCalledWith({
+      type: "warning",
+      toolName: expect.stringContaining("mcp__srv__keep"),
+    });
   });
 });
 

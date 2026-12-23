@@ -2,6 +2,7 @@ import { initTheme } from "@earendil-works/pi-coding-agent";
 import { beforeEach, describe, expect, it, vi } from "vitest";
 import type { AgentRecord } from "../src/types.js";
 import type { ViewerBackgroundAction } from "../src/ui/conversation-viewer.js";
+import { invocationSummary } from "../src/ui/hub/hub-headers.js";
 
 // The transcript components read pi's global theme; only the TUI normally sets it up.
 initTheme(undefined, false);
@@ -48,7 +49,7 @@ vi.mock("@earendil-works/pi-tui", async (importOriginal) => {
 
 // Must import AFTER vi.mock declaration (vitest hoists vi.mock but the
 // dynamic import of the test subject must happen after)
-const { stripTerminalSequences, visibleWidth } = await import("@earendil-works/pi-tui");
+const { visibleWidth } = await import("@earendil-works/pi-tui");
 const { ConversationViewer } = await import("../src/ui/conversation-viewer.js");
 
 // ── Helpers ────────────────────────────────────────────────────────────
@@ -58,6 +59,15 @@ function mockTui(rows = 40, columns = 80) {
     terminal: { rows, columns },
     requestRender: vi.fn(),
   } as any;
+}
+
+/** Embedded host with the viewport height the old windowed overlay left for content. */
+function mockHost(rows = 40, over: Record<string, unknown> = {}) {
+  return {
+    viewportRows: Math.max(1, Math.floor((rows * 70) / 100) - 6),
+    onBack: vi.fn(),
+    ...over,
+  };
 }
 
 function mockSession(messages: any[] = []) {
@@ -110,18 +120,10 @@ beforeEach(() => {
   markdownThrows = false;
 });
 
-describe("ConversationViewer invocation line", () => {
-  /** The `↳` metadata row for a record — the header block's second row, always drawn. */
+describe("hub invocation summary", () => {
+  /** The `↳` line's content for a record — the hub header block's second row. */
   function invocationLine(invocation: AgentRecord["invocation"]): string {
-    const viewer = new ConversationViewer(
-      mockTui(30, 200), mockSession([]), mockRecord({ invocation }), undefined,
-      { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any,
-      vi.fn(),
-    );
-    // The row arrives inside the overlay's frame, padded out to the right
-    // border; what is under test is the metadata it carries.
-    const row = viewer.render(200).find(l => l.includes("↳"));
-    return row ? stripTerminalSequences(row).slice(row.indexOf("↳")).replace(/\s*[│\u{1FB75}]?\s*$/u, "") : "";
+    return invocationSummary(mockRecord({ invocation }));
   }
 
   // The canonical id, not the short label the widget uses: this overlay is
@@ -132,12 +134,12 @@ describe("ConversationViewer invocation line", () => {
       modelId: "anthropic/claude-sonnet-4-6",
       thinking: "high",
       maxTurns: 60,
-    })).toBe("↳ anthropic/claude-sonnet-4-6 · thinking: high · max turns: 60");
+    })).toBe("anthropic/claude-sonnet-4-6 · thinking: high · max turns: 60");
   });
 
   it("falls back to the short label when no canonical id was captured", () => {
     expect(invocationLine({ modelName: "sonnet 4.6", thinking: "high" }))
-      .toBe("↳ sonnet 4.6 · thinking: high");
+      .toBe("sonnet 4.6 · thinking: high");
   });
 
   it("discloses a model and level the run did not honor", () => {
@@ -147,60 +149,26 @@ describe("ConversationViewer invocation line", () => {
       requestedModel: "google/gemini-3-pro",
       thinking: "low",
       requestedThinking: "max",
-    })).toBe("↳ anthropic/claude-haiku-4-5 (asked google/gemini-3-pro) · thinking: low (asked max)");
+    })).toBe("anthropic/claude-haiku-4-5 (asked google/gemini-3-pro) · thinking: low (asked max)");
   });
 
   it("renders the empty row for a record with no invocation", () => {
     // The row is one of the header block's three: it stays, so the rule and
     // the body below it do not move by a row per record.
-    expect(invocationLine(undefined)).toBe("↳ —");
-  });
-});
-
-describe("ConversationViewer cost display", () => {
-  /** The header line, with a cost of `cost` on the record and showCost `on`. */
-  function header(on: boolean, cost: number): string {
-    const record = mockRecord({
-      lifetimeUsage: { input: 1000, output: 200, cacheWrite: 0, cost },
-    } as Partial<AgentRecord>);
-    const viewer = new ConversationViewer(
-      mockTui(30, 200), mockSession([]), record, undefined,
-      { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any,
-      vi.fn(), undefined, undefined, undefined, on,
-    );
-    return viewer.render(200).join("\n");
-  }
-
-  it("shows the cost beside the token count when enabled", () => {
-    // The viewer opens on finished agents, whose live activity entry is gone —
-    // so this reads the record, and would show nothing if it did not.
-    const out = header(true, 0.0042);
-    expect(out).toContain("1.2k token");
-    expect(out).toContain("~$0.0042");
-  });
-
-  it("shows no cost when disabled", () => {
-    const out = header(false, 0.0042);
-    expect(out).toContain("1.2k token");
-    expect(out).not.toContain("$");
-  });
-
-  it("shows no cost for a model with no pricing data", () => {
-    expect(header(true, 0)).not.toContain("$");
+    expect(invocationLine(undefined)).toBe("—");
   });
 });
 
 describe("ConversationViewer", () => {
-  it("closes with Ctrl+C when not composing", () => {
-    const done = vi.fn();
+  it("returns to the host on Ctrl+C when not composing", () => {
+    const back = vi.fn();
     const viewer = new ConversationViewer(
-      mockTui(), mockSession(), mockRecord(), undefined, ansiTheme(), done,
+      mockTui(), mockSession(), mockRecord(), undefined, ansiTheme(), mockHost(40, { onBack: back }),
     );
 
     viewer.handleInput("\x03");
 
-    expect(done).toHaveBeenCalledOnce();
-    expect(done).toHaveBeenCalledWith(undefined);
+    expect(back).toHaveBeenCalledOnce();
   });
 
   describe("render width safety", () => {
@@ -209,7 +177,7 @@ describe("ConversationViewer", () => {
     it("no line exceeds width with empty messages", () => {
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession([]), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession([]), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -222,7 +190,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -237,7 +205,7 @@ describe("ConversationViewer", () => {
           mockRecord({ description: `${"a".repeat(prefixLength)}界more` }),
           undefined,
           ansiTheme(),
-          vi.fn(),
+          mockHost(30),
         );
 
         for (const line of viewer.render(width)) {
@@ -258,7 +226,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -271,7 +239,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -284,7 +252,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -299,7 +267,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -315,7 +283,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -336,7 +304,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord({ status: "running" }), activity as any, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord({ status: "running" }), activity as any, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -354,7 +322,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -367,7 +335,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of [8, 10, 15, 20]) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -380,7 +348,7 @@ describe("ConversationViewer", () => {
       ];
       for (const w of widths) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         assertAllLinesFit(viewer.render(w), w);
       }
@@ -399,7 +367,7 @@ describe("ConversationViewer", () => {
       const session = mockSession(messages);
       const viewer = new ConversationViewer(
         mockTui(rows, 80), session, mockRecord({ status: "completed" }), undefined,
-        ansiTheme(), vi.fn(),
+        ansiTheme(), mockHost(rows),
       );
       // Tests that mutate `messages` in place fire the session event pi
       // always fires for a transcript change — the content-lines cache keys
@@ -434,7 +402,7 @@ describe("ConversationViewer", () => {
       });
       const viewer = new ConversationViewer(
         mockTui(200, 80), session, mockRecord({ status: "running" }), undefined,
-        ansiTheme(), vi.fn(),
+        ansiTheme(), mockHost(200),
       );
       const content = ((viewer as any).buildContentLines(76) as string[]).map(strip);
 
@@ -446,7 +414,7 @@ describe("ConversationViewer", () => {
       const { session } = streamingSession(assistant("earlier done"), { role: "assistant", content: [] });
       const viewer = new ConversationViewer(
         mockTui(200, 80), session, mockRecord({ status: "running" }), undefined,
-        ansiTheme(), vi.fn(),
+        ansiTheme(), mockHost(200),
       );
       const content = ((viewer as any).buildContentLines(76) as string[]).map(strip);
 
@@ -463,37 +431,6 @@ describe("ConversationViewer", () => {
       expect(out).not.toContain("**bold**");
       expect(out).toContain("bold");
     });
-
-    
-
-    
-
-    
-
-    
-
-    
-
-    
-
-    it("keeps the footer's navigation hints intact at 80 columns", () => {
-      const viewer = new ConversationViewer(
-        mockTui(200, 80), mockSession(assistant("hi")), mockRecord({ status: "running" }), undefined,
-        ansiTheme(), vi.fn(), vi.fn(), undefined, vi.fn(),
-      );
-      const lines = viewer.render(80);
-      const footer = strip(lines[lines.length - 2]);
-
-      expect(footer).toContain("Enter steer");
-      expect(footer).toContain("x stop");
-      expect(footer).toContain("Esc close");
-    });
-
-    
-
-    
-
-    
 
     
 
@@ -577,7 +514,7 @@ describe("ConversationViewer", () => {
       // Narrower widths stay covered by the wrapTextWithAnsi safety net above.
       for (const w of [20, 40, 80, 120]) {
         const viewer = new ConversationViewer(
-          mockTui(30, w), mockSession(assistant(text)), mockRecord(), undefined, ansiTheme(), vi.fn(),
+          mockTui(30, w), mockSession(assistant(text)), mockRecord(), undefined, ansiTheme(), mockHost(30),
         );
         const content = (viewer as any).buildContentLines(w) as string[];
 
@@ -615,7 +552,7 @@ describe("ConversationViewer", () => {
         { role: "toolResult", toolUseId: "t1", content: [{ type: "text", text: "output" }] },
       ];
       const viewer = new ConversationViewer(
-        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
       );
       assertAllLinesFit(callBuildContentLines(viewer, w), w);
     });
@@ -626,7 +563,7 @@ describe("ConversationViewer", () => {
 
       const messages = [{ role: "user", content: "hello" }];
       const viewer = new ConversationViewer(
-        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
       );
       assertAllLinesFit(callBuildContentLines(viewer, w), w);
     });
@@ -639,7 +576,7 @@ describe("ConversationViewer", () => {
         { role: "assistant", content: [{ type: "text", text: "response" }] },
       ];
       const viewer = new ConversationViewer(
-        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
       );
       assertAllLinesFit(callBuildContentLines(viewer, w), w);
     });
@@ -655,7 +592,7 @@ describe("ConversationViewer", () => {
         },
       ];
       const viewer = new ConversationViewer(
-        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
       );
       assertAllLinesFit(callBuildContentLines(viewer, w), w);
     });
@@ -668,79 +605,19 @@ describe("ConversationViewer", () => {
         { role: "toolResult", toolUseId: "t1", content: [{ type: "text", text: "output" }] },
       ];
       const viewer = new ConversationViewer(
-        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), vi.fn(),
+        mockTui(30, w), mockSession(messages), mockRecord(), undefined, ansiTheme(), mockHost(30),
       );
       assertAllLinesFit(callBuildContentLines(viewer, w), w);
-    });
-  });
-
-  describe("stop key", () => {
-    const W = 80;
-
-    it("two-press x stops a running agent (first arms, second aborts)", () => {
-      const onStop = vi.fn();
-      const tui = mockTui(30, W);
-      const viewer = new ConversationViewer(
-        tui, mockSession(), mockRecord({ status: "running" }), undefined, ansiTheme(), vi.fn(), onStop,
-      );
-
-      // Idle footer offers the stop affordance.
-      expect(viewer.render(W).join("\n")).toContain("x stop");
-
-      // First press arms (no abort yet) and re-renders.
-      viewer.handleInput("x");
-      expect(onStop).not.toHaveBeenCalled();
-      expect(tui.requestRender).toHaveBeenCalled();
-      expect(viewer.render(W).join("\n")).toContain("x again to STOP");
-
-      // Second press aborts.
-      viewer.handleInput("x");
-      expect(onStop).toHaveBeenCalledTimes(1);
-    });
-
-    it("any other key disarms the confirm", () => {
-      const onStop = vi.fn();
-      const viewer = new ConversationViewer(
-        mockTui(30, W), mockSession(), mockRecord({ status: "running" }), undefined, ansiTheme(), vi.fn(), onStop,
-      );
-
-      viewer.handleInput("x");                       // arm
-      viewer.handleInput("j");                       // scroll → disarm
-      expect(viewer.render(W).join("\n")).toContain("x stop");
-      expect(viewer.render(W).join("\n")).not.toContain("x again to STOP");
-
-      viewer.handleInput("x");                       // arms again, does NOT stop
-      expect(onStop).not.toHaveBeenCalled();
-    });
-
-    it("does not offer or perform stop once the agent is no longer running", () => {
-      const onStop = vi.fn();
-      const viewer = new ConversationViewer(
-        mockTui(30, W), mockSession(), mockRecord({ status: "completed" }), undefined, ansiTheme(), vi.fn(), onStop,
-      );
-
-      expect(viewer.render(W).join("\n")).not.toContain("x stop");
-      viewer.handleInput("x");
-      viewer.handleInput("x");
-      expect(onStop).not.toHaveBeenCalled();
-    });
-
-    it("no stop affordance when no onStop handler is provided (read-only history)", () => {
-      const viewer = new ConversationViewer(
-        mockTui(30, W), mockSession(), mockRecord({ status: "running" }), undefined, ansiTheme(), vi.fn(),
-      );
-      expect(viewer.render(W).join("\n")).not.toContain("x stop");
-      expect(() => { viewer.handleInput("x"); viewer.handleInput("x"); }).not.toThrow();
     });
   });
 
   describe("background key", () => {
     const W = 80;
 
-    const backgroundViewer = (record: AgentRecord, action?: ViewerBackgroundAction, width = W) =>
+    const backgroundViewer = (record: AgentRecord, action?: ViewerBackgroundAction) =>
       new ConversationViewer(
-        mockTui(30, width), mockSession([]), record, undefined, ansiTheme(),
-        vi.fn(), vi.fn(), undefined, vi.fn(), false, "auto", action,
+        mockTui(30, W), mockSession([]), record, undefined, ansiTheme(), mockHost(30),
+        undefined, undefined, action,
       );
 
     /** An action available until it is sent, as the extension's is. */
@@ -750,45 +627,29 @@ describe("ConversationViewer", () => {
       return { available: () => available, send };
     };
 
-    it("offers b while the owner says the run can be handed off, and sends once", () => {
+    it("sends once while the owner says the run can be handed off", () => {
       const action = oneShotAction();
       const viewer = backgroundViewer(mockRecord({ status: "running" }), action);
-
-      expect(viewer.render(W).join("\n")).toContain("b bg");
       viewer.handleInput("b");
       expect(action.send).toHaveBeenCalledTimes(1);
-
-      expect(viewer.render(W).join("\n")).not.toContain("b bg");
       viewer.handleInput("b");
       expect(action.send).toHaveBeenCalledTimes(1);
     });
 
-    it("hides and ignores b when the owner says it is unavailable", () => {
+    it("ignores b when the owner says it is unavailable", () => {
       // The record alone cannot say: a blocking, running agent-generator spawn
       // has no tool call to release. Only the owner's answer counts.
       const send = vi.fn();
       const viewer = backgroundViewer(
         mockRecord({ status: "running", blocking: true }), { available: () => false, send },
       );
-      expect(viewer.render(W).join("\n")).not.toContain("b bg");
       viewer.handleInput("b");
       expect(send).not.toHaveBeenCalled();
     });
 
-    it("omits b entirely when no action is supplied", () => {
+    it("ignores b entirely when no action is supplied", () => {
       const viewer = backgroundViewer(mockRecord({ status: "running", blocking: true }), undefined);
-      expect(viewer.render(W).join("\n")).not.toContain("b bg");
       expect(() => viewer.handleInput("b")).not.toThrow();
-    });
-
-    it("keeps the footer within width at 80 columns with every action showing", () => {
-      const viewer = backgroundViewer(mockRecord({ status: "running" }), oneShotAction(), 80);
-      const lines = viewer.render(80);
-      const footer = lines.find(l => l.includes("b bg"));
-      expect(footer).toBeDefined();
-      expect(footer).toContain("Enter steer");
-      expect(footer).toContain("x stop");
-      assertAllLinesFit(lines, 80);
     });
   });
 
@@ -800,20 +661,19 @@ describe("ConversationViewer", () => {
       const tui = mockTui(30, W);
       const viewer = new ConversationViewer(
         tui, mockSession(), mockRecord({ status: opts.status ?? "running" }),
-        undefined, ansiTheme(), vi.fn(), undefined, undefined, onSteer,
+        undefined, ansiTheme(), mockHost(30), undefined, onSteer,
       );
       return { viewer, tui, onSteer };
     }
 
-    it("offers the steer affordance for a running agent and opens on Enter", () => {
+    it("opens the composer on Enter for a running agent", () => {
       const { viewer } = makeViewer();
-      expect(viewer.render(W).join("\n")).toContain("Enter steer");
+      expect(viewer.composing).toBe(false);
 
       viewer.handleInput("\r"); // Enter
-      // Composer is shown (its prompt + send/cancel hint), idle footer is gone.
       const out = viewer.render(W).join("\n");
+      expect(viewer.composing).toBe(true);
       expect(out).toContain("Enter send · Esc cancel");
-      expect(out).not.toContain("Enter steer");
     });
 
     it("typing then Enter sends the trimmed message and closes the composer", async () => {
@@ -889,12 +749,14 @@ describe("ConversationViewer", () => {
       viewer.handleInput("\x1b"); // Esc
       expect(viewer.composing).toBe(false);
       expect(onSteer).toHaveBeenCalledExactlyOnceWith("keep waiting");
-      // The steer is still in flight: no second one may start from the idle footer.
-      expect(viewer.render(W).join("\n")).not.toContain("Enter steer");
+      // The steer is still in flight: no second composer may start yet.
+      viewer.handleInput("\r");
+      expect(viewer.composing).toBe(false);
 
       accept(true);
       await vi.waitFor(() => expect((viewer as any).sending).toBe(false));
-      expect(viewer.render(W).join("\n")).toContain("Enter steer");
+      viewer.handleInput("\r");
+      expect(viewer.composing).toBe(true);
     });
 
     it("does not render or clear the composer when a resolved steer lands after disposal", async () => {
@@ -958,20 +820,21 @@ describe("ConversationViewer", () => {
       expect(viewer.render(W).join("\n")).toContain("Enter send · Esc cancel");
     });
 
-    it("no steer affordance once the agent is no longer running", () => {
+    it("does not open the composer once the agent is no longer running", () => {
       const { viewer, onSteer } = makeViewer({ status: "completed" });
-      expect(viewer.render(W).join("\n")).not.toContain("Enter steer");
       viewer.handleInput("\r");
+      expect(viewer.composing).toBe(false);
       expect(viewer.render(W).join("\n")).not.toContain("Enter send");
       expect(onSteer).not.toHaveBeenCalled();
     });
 
-    it("no steer affordance when no onSteer handler is provided", () => {
+    it("does not open the composer when no onSteer handler is provided", () => {
       const viewer = new ConversationViewer(
-        mockTui(30, W), mockSession(), mockRecord({ status: "running" }), undefined, ansiTheme(), vi.fn(),
+        mockTui(30, W), mockSession(), mockRecord({ status: "running" }), undefined, ansiTheme(), mockHost(30),
       );
-      expect(viewer.render(W).join("\n")).not.toContain("Enter steer");
       expect(() => viewer.handleInput("\r")).not.toThrow();
+      expect(viewer.composing).toBe(false);
+      expect(viewer.render(W).join("\n")).not.toContain("Enter send");
     });
 
     it("composer rows never exceed width", () => {
@@ -979,7 +842,7 @@ describe("ConversationViewer", () => {
         const tui = mockTui(30, w);
         const viewer = new ConversationViewer(
           tui, mockSession(), mockRecord({ status: "running" }),
-          undefined, ansiTheme(), vi.fn(), undefined, undefined, vi.fn(),
+          undefined, ansiTheme(), mockHost(30), undefined, vi.fn(),
         );
         viewer.handleInput("\r"); // open composer
         for (const ch of "x".repeat(200)) viewer.handleInput(ch);
@@ -989,21 +852,23 @@ describe("ConversationViewer", () => {
   });
 });
 
-describe("ConversationViewer embedded chrome (host-composed identity and band)", () => {
+describe("ConversationViewer embedded host contract", () => {
   const plainTheme = { fg: (_c: string, t: string) => t, bold: (t: string) => t } as any;
 
-  /** An embedded viewer with every option passed explicitly. */
-  function embedded(options: any, messages: any[] = [], over: Partial<AgentRecord> = {}, activity?: any) {
+  function embedded(hostOver: Record<string, unknown>, messages: any[] = [], over: Partial<AgentRecord> = {}, activity?: any) {
     return new ConversationViewer(
-      mockTui(24, 60), mockSession(messages), mockRecord(over), activity, plainTheme, vi.fn(),
-      undefined, undefined, undefined, undefined, "auto", undefined,
-      { frameless: true, ...options },
+      mockTui(24, 60),
+      mockSession(messages),
+      mockRecord(over),
+      activity,
+      plainTheme,
+      { viewportRows: 10, onBack: vi.fn(), ...hostOver },
     );
   }
 
   it("renders exactly `viewportRows` content rows and no chrome of its own", () => {
     const viewer = embedded(
-      { identity: false, footer: false, viewportRows: 4 },
+      { viewportRows: 4 },
       [{ role: "user", content: "hello" }],
     );
     const lines = viewer.render(60);
@@ -1014,53 +879,24 @@ describe("ConversationViewer embedded chrome (host-composed identity and band)",
     expect(out).not.toContain("─");
     expect(out).not.toContain("m md");
     expect(out).not.toContain("Esc close");
-    // The labelled user bubble: the main-screen component pads it with a row
-    // of background above and below the text, so match on content, not rows.
     const stripped = lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, "").trim());
     expect(stripped).toContain("[User]");
     expect(stripped).toContain("hello");
   });
 
-  it("keeps the body budget when the terminal is tall, so the host's pane arithmetic decides", () => {
-    const viewer = embedded(
-      { identity: false, footer: false, viewportRows: () => 7 },
-      [{ role: "user", content: "hello" }],
-    );
+  it("re-reads viewportRows each render, so the host can resize the pane", () => {
+    let rows = 7;
+    const viewer = embedded({ viewportRows: () => rows }, [{ role: "user", content: "hello" }]);
     expect(viewer.render(60)).toHaveLength(7);
+    rows = 4;
+    expect(viewer.render(60)).toHaveLength(4);
   });
 
-  it("suppresses identity but keeps the footer when only the identity is the host's", () => {
-    const viewer = embedded({ identity: false, viewportRows: 3 }, [{ role: "user", content: "hi" }]);
-    const out = viewer.render(60).join("\n");
-    expect(out).not.toContain("↳");
-    expect(out).toContain("Esc close");
-  });
-
-  it("draws a prebuilt identity block in place of its own, then the rule", () => {
-    const viewer = embedded(
-      { identity: ["● prebuilt name", "  ↳ prebuilt run"], viewportRows: 4 },
-      [{ role: "user", content: "hi" }],
-    );
-    const lines = viewer.render(60);
-    expect(lines[0]).toContain("● prebuilt name");
-    expect(lines[1]).toContain("  ↳ prebuilt run");
-    expect(lines[2]).toContain("─");
-    const stripped = lines.map(l => l.replace(/\x1b\[[0-9;]*m/g, "").trim());
-    expect(stripped).toContain("[User]");
-    expect(lines.join("\n")).not.toContain("test agent");
-  });
-
-  it("renders the `↳` line model-only — the run lead is the host identity's job", () => {
-    const viewer = embedded({}, [], { invocation: { modelName: "sonnet 4.6", modelId: "anthropic/claude-sonnet-4-6", isolation: "worktree" } });
-    expect(viewer.render(60).join("\n")).toContain("↳ anthropic/claude-sonnet-4-6 · worktree");
-  });
-
-  it("keeps the composer usable when the host owns the footer", () => {
+  it("keeps the composer inside the host's viewport budget", () => {
     const tui = mockTui(24, 60);
     const viewer = new ConversationViewer(
-      tui, mockSession([{ role: "user", content: "hi" }]), mockRecord(), undefined, plainTheme, vi.fn(),
-      undefined, undefined, vi.fn(), undefined, "auto", undefined,
-      { frameless: true, identity: false, footer: false, viewportRows: () => 6 },
+      tui, mockSession([{ role: "user", content: "hi" }]), mockRecord(), undefined, plainTheme,
+      { viewportRows: 6, onBack: vi.fn() }, undefined, vi.fn(),
     );
     viewer.handleInput("\r"); // Enter opens the composer
     const lines = viewer.render(60);
@@ -1086,60 +922,3 @@ describe("ConversationViewer embedded chrome (host-composed identity and band)",
     expect(bare(nearestContent)).toBe("hi");
   });
 });
-
-describe("ConversationViewer windowed borders (Pi style vs Claude style)", () => {
-  it("renders edge-to-edge rules and no side rails in Pi native style", () => {
-    const viewer = new ConversationViewer(
-      mockTui(24, 60), mockSession([{ role: "user", content: "hello" }]), mockRecord(), undefined, ansiTheme(), vi.fn(),
-      undefined, undefined, undefined, false, "auto", undefined,
-      { uiStyle: "pi" },
-    );
-    const lines = viewer.render(60);
-    // Top border is edge-to-edge U+2594 with no corners
-    expect(stripTerminalSequences(lines[0])).toBe("\u2594".repeat(60));
-    expect(lines[0]).not.toContain("╭");
-    expect(lines[0]).not.toContain("╮");
-
-    // Content lines have space margins and no │ side rails
-    const contentLines = lines.slice(1, -1);
-    for (const l of contentLines) {
-      const stripped = stripTerminalSequences(l);
-      expect(stripped).not.toMatch(/^│/);
-      expect(stripped).not.toMatch(/│$/);
-      expect(stripped).not.toMatch(/^\u{1FB70}/u);
-      expect(stripped).not.toMatch(/\u{1FB75}$/u);
-      expect(visibleWidth(l)).toBe(60);
-    }
-
-    // Bottom border is edge-to-edge U+2581 with no corners
-    const last = lines[lines.length - 1];
-    expect(stripTerminalSequences(last)).toBe("\u2581".repeat(60));
-    expect(last).not.toContain("╰");
-    expect(last).not.toContain("╯");
-  });
-
-  it("renders rounded box corners and side rails in Claude Code style", () => {
-    const viewer = new ConversationViewer(
-      mockTui(24, 60), mockSession([{ role: "user", content: "hello" }]), mockRecord(), undefined, ansiTheme(), vi.fn(),
-      undefined, undefined, undefined, false, "auto", undefined,
-      { uiStyle: "claude" },
-    );
-    const lines = viewer.render(60);
-    // Top border is rounded ╭──╮
-    expect(stripTerminalSequences(lines[0])).toBe(`╭${"─".repeat(58)}╮`);
-
-    // Content lines have │ rails on both sides
-    const contentLines = lines.slice(1, -1);
-    for (const l of contentLines) {
-      const stripped = stripTerminalSequences(l);
-      expect(stripped.startsWith("│")).toBe(true);
-      expect(stripped.endsWith("│")).toBe(true);
-      expect(visibleWidth(l)).toBe(60);
-    }
-
-    // Bottom border is rounded ╰──╯
-    const last = lines[lines.length - 1];
-    expect(stripTerminalSequences(last)).toBe(`╰${"─".repeat(58)}╯`);
-  });
-});
-

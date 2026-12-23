@@ -14,7 +14,6 @@ import {
 } from "@earendil-works/pi-tui";
 import type { AgentRecord, UIStyle } from "../types.js";
 import {
-  buildPhaseGroups,
   currentPhaseIndex,
   displayState,
   flattenRunAgents,
@@ -26,12 +25,11 @@ import { ConversationViewer } from "./conversation-viewer.js";
 import type { FleetWorkflow } from "./fleet-list.js";
 import {
   hubEntryIndex,
-  hubRunGroups,
   hubRunIndex,
   hubScopeEntries,
   hubWorkflows,
 } from "./hub/hub-data.js";
-import { buildPageFooter } from "./hub/hub-footer.js";
+import { buildPageFooter, type PageFooterInput } from "./hub/hub-footer.js";
 import {
   agentHeaderLines,
   paintWindow,
@@ -85,6 +83,7 @@ import {
   POPUP_HEIGHT_PCT,
   POPUP_OVERLAY_OPTIONS,
   padLines,
+  runGroups as runGroupsOf,
   TICK_MS,
   type WorkflowRunControls,
 } from "./hub/hub-types.js";
@@ -134,7 +133,7 @@ export async function openAgentHub(ui: HubUICtx, deps: AgentHubDeps, initial?: A
     focusId: known ? target : undefined,
     focusRunId: !known && run ? run.id : undefined,
     runId: runSource ? (run?.id ?? runTarget) : undefined,
-    runItemSel: runSource ? currentPhaseIndex(hubRunGroups(deps, runTarget!)) : undefined,
+    runItemSel: runSource ? currentPhaseIndex(runGroupsOf(runSource)) : undefined,
     detailOpen: known ?? false,
     scopeStack,
   };
@@ -176,6 +175,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
   runItemSel = 0;
   detailOpen = false;
   private lastWidth: number | undefined;
+  private entriesSnapshot: HubEntry[] | undefined;
   logScroll = 0;
   private logReadout: { lines: number; percent: number } | undefined;
   private refused = false;
@@ -403,8 +403,8 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     return hubWorkflows(this.deps);
   }
 
-  private agentRecords(): AgentRecord[] {
-    return this.entries()
+  private agentRecords(entries: readonly HubEntry[] = this.entries()): AgentRecord[] {
+    return entries
       .filter((e): e is HubEntry & { kind: "agent" } => e.kind === "agent")
       .map(e => e.record);
   }
@@ -414,6 +414,10 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
   }
 
   entries(): HubEntry[] {
+    return this.entriesSnapshot ?? this.computeEntries();
+  }
+
+  private computeEntries(): HubEntry[] {
     const raw = hubScopeEntries(this.deps, this.currentScopeId());
     const filter = this.activeFilter().trim().toLowerCase();
     if (!filter) return raw;
@@ -443,8 +447,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     dispatchHubInput(this, data);
   }
 
-  runAgentActionKeys(): { skip: boolean; retry: boolean } {
-    const run = this.currentRun();
+  runAgentActionKeys(run: FleetWorkflow | undefined = this.currentRun()): { skip: boolean; retry: boolean } {
     if (!run || !this.deps.workflowControls?.(run.id)) return { skip: false, retry: false };
     const entry = this.runAgents()[this.clampRunAgentIndex()];
     return agentActions(entry, run.status);
@@ -465,8 +468,8 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     return this.page === "WA" || (this.page === "R" && !this.runRowSelected());
   }
 
-  runRowSelected(): boolean {
-    return this.page === "R" && this.entries()[this.selected]?.kind === "workflow";
+  runRowSelected(entries: readonly HubEntry[] = this.entries()): boolean {
+    return this.page === "R" && entries[this.selected]?.kind === "workflow";
   }
 
   stackedMode(): boolean {
@@ -615,8 +618,13 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
       this.refuseSize();
       return [];
     }
-    if (this.view === "activity") return this.renderActivityWindow(width, terminalRows);
-    return this.renderHubPage(width, terminalRows);
+    this.entriesSnapshot = this.computeEntries();
+    try {
+      if (this.view === "activity") return this.renderActivityWindow(width, terminalRows);
+      return this.renderHubPage(width, terminalRows);
+    } finally {
+      this.entriesSnapshot = undefined;
+    }
   }
 
   private viewportPct(): number {
@@ -631,12 +639,13 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
   }
 
   private renderHubPage(width: number, terminalRows: number): string[] {
-    if (this.page === "R") this.reconcileSelection();
+    const entries = this.entries();
+    if (this.page === "R") this.reconcileSelection(entries);
     const twoPane = width >= TWO_PANE_MIN_WIDTH;
     if (twoPane) this.detailOpen = false;
     const header: WindowRow[] = [];
     if (this.filterInput || this.filterText) {
-      header.push({ kind: "full", cells: [{ text: this.filterLine(windowInnerWidth(width)) }] });
+      header.push({ kind: "full", cells: [{ text: this.filterLine(windowInnerWidth(width), entries) }] });
     }
     const chrome = HUB_CHROME_ROWS + (header.length > 0 ? 1 : 0);
     const bodyRows = paneBodyHeight({
@@ -644,7 +653,6 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
       viewportPct: this.viewportPct(),
       chromeRows: chrome,
       min: 1,
-      fallbackRows: HUB_FALLBACK_ROWS - HUB_CHROME_ROWS,
     });
 
     const body: WindowRow[] = [];
@@ -652,11 +660,11 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
 
     let panes: ReturnType<typeof masterPaneGeometry> | undefined;
     if (!twoPane) {
-      body.push(...this.stackedLines(width - 4, bodyRows));
+      body.push(...this.stackedLines(width - 4, bodyRows, entries));
     } else {
       panes = masterPaneGeometry(width, this.listWidth);
-      const left = this.leftPaneLines(panes.listWidth, bodyRows);
-      const right = this.rightPaneLines(panes.detailWidth, bodyRows);
+      const left = this.leftPaneLines(panes.listWidth, bodyRows, entries);
+      const right = this.rightPaneLines(panes.detailWidth, bodyRows, entries);
       for (let i = 0; i < bodyRows; i++) {
         const rightRow = right[i];
         body.push(isHeaderRule(rightRow)
@@ -666,7 +674,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     }
 
     const rows: WindowRow[] = [...header, ...body];
-    rows.push({ kind: "band" }, { kind: "full", cells: [{ text: this.pageFooter(windowInnerWidth(width)) }] });
+    rows.push({ kind: "band" }, { kind: "full", cells: [{ text: this.pageFooter(windowInnerWidth(width), entries) }] });
 
     return paintWindow(
       renderWindow({
@@ -684,39 +692,56 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     );
   }
 
-  private pageFooter(width: number): string {
-    return buildPageFooter({
-      page: this.page,
+  private footerInput(
+    width: number,
+    page: HubPage,
+    entries: readonly HubEntry[],
+    currentRun: FleetWorkflow | undefined,
+    viewerBand: { text: string; expanded: boolean } | undefined,
+    readout: string | undefined,
+  ): PageFooterInput {
+    return {
+      page,
       width,
-      runRowSelected: this.runRowSelected(),
-      viewerBand: this.viewerBand(),
+      runRowSelected: this.runRowSelected(entries),
+      viewerBand,
       transcriptPage: this.transcriptPage(),
-      currentRun: this.currentRun(),
-      hasWorkflowControls: !!(this.currentRun() && this.deps.workflowControls?.(this.currentRun()!.id)),
-      runAgentActionKeys: this.runAgentActionKeys(),
+      currentRun,
+      hasWorkflowControls: !!(currentRun && this.deps.workflowControls?.(currentRun.id)),
+      runAgentActionKeys: page === "WA" ? this.runAgentActionKeys(currentRun) : { skip: false, retry: false },
       stopArmed: this.stopArmed,
-      readout: this.pageReadout(),
+      readout,
       popup: this.popup,
       detailOpen: this.detailOpen,
       theme: this.theme,
       scopeParentName: this.scopeParentName(),
-      selectedAgentStatus: this.focusedRecord()?.status,
-    });
+      selectedAgentStatus: this.focusedRecord(entries)?.status,
+    };
   }
 
-  private viewerBand(): { text: string; expanded: boolean; stopArmed: boolean } | undefined {
+  private pageFooter(width: number, entries: readonly HubEntry[] = this.entries()): string {
+    const currentRun = this.currentRun();
+    const viewerBand = this.viewerBand();
+    return buildPageFooter(
+      this.footerInput(width, this.page, entries, currentRun, viewerBand, this.pageReadout(viewerBand, currentRun)),
+    );
+  }
+
+  private viewerBand(): { text: string; expanded: boolean } | undefined {
     return this.transcriptPage() ? this.viewer?.bandReadout() : undefined;
   }
 
-  private pageReadout(): string | undefined {
-    if (this.transcriptPage()) return this.viewer?.bandReadout().text || undefined;
+  private pageReadout(
+    viewerBand: { text: string; expanded: boolean } | undefined,
+    currentRun: FleetWorkflow | undefined,
+  ): string | undefined {
+    if (this.transcriptPage()) return viewerBand?.text || undefined;
     if (this.page === "SL" || this.page === "SAL" || this.page === "L") {
       const log = this.logReadout;
       return log ? `${log.lines} lines · ${log.percent}%` : undefined;
     }
     if (this.page === "W") {
-      const run = this.currentRun();
-      return run ? this.runReadout(run) : undefined;
+      return currentRun ? this.runReadout(currentRun) : undefined;
     }
     return undefined;
   }
@@ -729,26 +754,29 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
   }
 
   private renderActivityWindow(width: number, terminalRows: number): string[] {
-    const items = this.reconcileSelection();
+    const items = this.reconcileSelection(this.entries());
     const rows = paneBodyHeight({
       terminalRows,
       viewportPct: this.viewportPct(),
       chromeRows: HUB_CHROME_ROWS + 2,
       min: 3,
-      fallbackRows: HUB_FALLBACK_ROWS - HUB_CHROME_ROWS,
     });
-    const pauseHint = this.focusedRecord()?.status === "paused" ? "p resume" : "p pause";
+    const footer = buildPageFooter(
+      this.footerInput(windowInnerWidth(width), "R", items, undefined, undefined, undefined),
+    );
+    const selected = items[this.selected];
+    const selectedId = selected === undefined ? undefined : selected.kind === "workflow" ? selected.workflow.id : selected.record.id;
     return paintWindow(
       renderWindow({
         width,
         box: this.effectiveBox(),
         style: this.effectiveStyle(),
         rows: [
-          { kind: "full", cells: [{ text: buildActivityTitle(width, this.agentRecords(), this.theme) }] },
+          { kind: "full", cells: [{ text: buildActivityTitle(width, this.agentRecords(items), this.theme) }] },
           { kind: "full", cells: [{ text: "─".repeat(width), color: "dim" }] },
-          ...buildActivityLines(rows, items, this.deps.agentActivity, this.theme),
-          { kind: "full", cells: [{ text: "─".repeat(width), color: "dim" }] },
-          { kind: "full", cells: [{ text: `↑↓ select · Enter open · x stop · ${pauseHint} · 1 agents · f ${this.popup ? "full" : "popup"} · q close` }] },
+          ...buildActivityLines(rows, items, this.deps.agentActivity, this.theme, selectedId),
+          { kind: "band" },
+          { kind: "full", cells: [{ text: footer }] },
         ],
         ellipsis: "…",
       }),
@@ -757,18 +785,18 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     );
   }
 
-  private filterLine(width: number): string {
+  private filterLine(width: number, entries: readonly HubEntry[] = this.entries()): string {
     const th = this.theme;
     if (this.filterInput) {
       const field = this.filterInput.render(Math.max(1, width - 2))[0] ?? "";
       return truncateToWidth(field + th.fg("dim", "  (Enter apply · Esc clear)"), width);
     }
     const total = hubScopeEntries(this.deps, this.currentScopeId()).length;
-    const shown = this.entries().length;
+    const shown = entries.length;
     return truncateToWidth(th.fg("accent", `/ ${this.filterText}`) + th.fg("dim", `  — ${shown}/${total} match${shown === 1 ? "" : "es"}`), width);
   }
 
-  private leftPaneLines(width: number, rows: number): WorkflowCardLine[] {
+  private leftPaneLines(width: number, rows: number, entries: readonly HubEntry[] = this.entries()): WorkflowCardLine[] {
     const isPi = this.effectiveStyle() === "pi";
     const scope = this.scopeRecord();
     const scopeTitle = this.hasScope()
@@ -780,7 +808,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
       const innerRows = rows - 2;
       const content = this.page === "WA" || this.page === "SAL" || this.page === "L"
         ? buildRunLeftLines(width, innerRows, this)
-        : buildRosterLines(width, innerRows, this.entries(), this.selected, this.activeFilter(), this.theme, scopeTitle);
+        : buildRosterLines(width, innerRows, entries, this.selected, this.activeFilter(), this.theme, scopeTitle);
       return [titleLine, sepLine, ...content];
     }
     switch (this.page) {
@@ -789,20 +817,20 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
       case "L":
         return buildRunLeftLines(width, rows, this);
       default:
-        return buildRosterLines(width, rows, this.entries(), this.selected, this.activeFilter(), this.theme, scopeTitle);
+        return buildRosterLines(width, rows, entries, this.selected, this.activeFilter(), this.theme, scopeTitle);
     }
   }
 
-  private rightPaneLines(width: number, rows: number): PaneRow[] {
+  private rightPaneLines(width: number, rows: number, entries: readonly HubEntry[] = this.entries()): PaneRow[] {
     switch (this.page) {
       case "R": {
-        const entry = this.entries()[this.selected];
+        const entry = entries[this.selected];
         return entry?.kind === "workflow"
           ? buildRunPreviewLines(entry.workflow, width, rows, this)
-          : this.transcriptLines(width, rows);
+          : this.transcriptLines(width, rows, entries);
       }
       case "WA":
-        return this.transcriptLines(width, rows);
+        return this.transcriptLines(width, rows, entries);
       case "SL":
       case "SAL":
         return buildAgentLogPageLines(width, rows, this);
@@ -813,8 +841,8 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     }
   }
 
-  private transcriptLines(width: number, rows: number): PaneRow[] {
-    const record = this.focusedRecord();
+  private transcriptLines(width: number, rows: number, entries: readonly HubEntry[] = this.entries()): PaneRow[] {
+    const record = this.focusedRecord(entries);
     if (!record) return [clampLine([{ text: this.theme.fg("dim", "no agent selected") }], width)];
     if (!record.session) {
       this.viewer?.dispose();
@@ -833,14 +861,14 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     return identityPane(this.agentIdentity(record, width), padLines(body, capacity));
   }
 
-  private stackedLines(width: number, rows: number): WindowRow[] {
+  private stackedLines(width: number, rows: number, entries: readonly HubEntry[] = this.entries()): WindowRow[] {
     const scope = this.scopeRecord();
     const scopeTitle = this.hasScope()
       ? `${scope?.alias ?? scope?.handle ?? scope?.type ?? "scope"} (scope)`
       : undefined;
     const lines: PaneRow[] = this.page === "R"
-      ? (this.detailOpen ? this.rightPaneLines(width, rows) : buildRosterLines(width, rows, this.entries(), this.selected, this.activeFilter(), this.theme, scopeTitle))
-      : this.rightPaneLines(width, rows);
+      ? (this.detailOpen ? this.rightPaneLines(width, rows, entries) : buildRosterLines(width, rows, entries, this.selected, this.activeFilter(), this.theme, scopeTitle))
+      : this.rightPaneLines(width, rows, entries);
     const content = lines.length > 0 ? lines : this.leftPaneLines(width, rows);
     const padded = content.slice(0, rows);
     for (let i = padded.length; i < rows; i++) padded.push([]);
@@ -858,29 +886,15 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
       record,
       this.deps.agentActivity.get(record.id),
       this.theme,
-      result => this.done(result),
-      () => {
-        if (this.deps.manager.abort(record.id)) {
-          this.deps.notify?.(`Stopped "${record.description}".`, "info");
-        }
+      {
+        viewportRows: () => this.viewerRows,
+        onBack: () => popPage(this),
+        viewerStyle: () => this.deps.viewerStyle?.() ?? "chat",
+        onUnhandledKey: data => pageUnhandledKey(this, data),
       },
       this.keybindings as ViewerKeybindings | undefined,
       message => this.deps.manager.steer(record.id, message),
-      this.deps.showCost,
-      this.deps.scrollbarMode?.() ?? "auto",
       this.deps.backgroundAction?.(record, message => this.deps.notify?.(message, "info")),
-      {
-        identity: false,
-        footer: false,
-        viewportRows: () => this.viewerRows,
-        onBack: () => popPage(this),
-        backHint: () => "↑↓ scroll · esc back · f full",
-        scrollHint: () => "PgUp/PgDn · Shift+↑↓ · j/k scroll",
-        frameless: () => true,
-        onUnhandledKey: data => pageUnhandledKey(this, data),
-        uiStyle: () => this.effectiveStyle(),
-        viewerStyle: () => this.deps.viewerStyle?.() ?? "chat",
-      },
     );
     return this.viewer;
   }
@@ -918,21 +932,21 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     });
   }
 
-  focusedRecord(): AgentRecord | undefined {
+  focusedRecord(entries: readonly HubEntry[] = this.entries()): AgentRecord | undefined {
     const fresh = (id: string | undefined) => (id === undefined ? undefined : this.deps.manager.listAgents().find(a => a.id === id));
     if (this.page === "R") {
-      const entry = this.entries()[this.selected];
+      const entry = entries[this.selected];
       return fresh(this.focusId) ?? (entry?.kind === "agent" ? fresh(entry.record.id) ?? entry.record : undefined);
     }
     if (this.page === "SL") return fresh(this.focusId);
     if (this.page === "WA" || this.page === "SAL") return this.selectedRunRecord();
     const source = this.runSource() ?? EMPTY_RUN_SOURCE;
-    const entries = flattenRunAgents(source.progress, source.meta?.phases);
-    const live = entries.filter(e => {
+    const runEntries = flattenRunAgents(runGroupsOf(source));
+    const live = runEntries.filter(e => {
       const state = displayState(e, source.task.status);
       return state === "running" || state === "paused";
     });
-    return fresh((live.at(-1) ?? entries.at(-1))?.recordId);
+    return fresh((live.at(-1) ?? runEntries.at(-1))?.recordId);
   }
 
   rosterRecordForCurrent(): AgentRecord | undefined {
@@ -947,7 +961,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
     if (roster) return roster;
     const source = this.runSource();
     if (!source) return undefined;
-    const agents = flattenRunAgents(source.progress, source.meta?.phases);
+    const agents = flattenRunAgents(runGroupsOf(source));
     return {
       id: this.runId,
       name: source.task.workflowName ?? this.runId,
@@ -986,8 +1000,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
   }
 
   pageGroups(): PhaseGroup[] {
-    const source = this.runSource() ?? EMPTY_RUN_SOURCE;
-    return buildPhaseGroups(source.progress, source.meta?.phases);
+    return runGroupsOf(this.runSource() ?? EMPTY_RUN_SOURCE);
   }
 
   clampRunItemIndex(
@@ -1018,7 +1031,7 @@ export class AgentHub implements Component, HubPaneHost, HubLogHost, AgentHubInp
 
   runAgents(): readonly WorkflowAgentEntry[] {
     const source = this.runSource() ?? EMPTY_RUN_SOURCE;
-    return flattenRunAgents(source.progress, source.meta?.phases);
+    return flattenRunAgents(runGroupsOf(source));
   }
 
   private selectedRunRecord(): AgentRecord | undefined {

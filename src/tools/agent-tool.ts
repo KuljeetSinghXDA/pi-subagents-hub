@@ -6,7 +6,7 @@ import { getDefaultMaxTurns, normalizeMaxTurns, SUBAGENT_TOOL_NAMES } from "../a
 import { getAgentConfig, getAvailableTypes, resolveSpawnType, resolveType } from "../agent-types.js";
 import { generateDockerName } from "../docker-names.js";
 import { buildDetails, createActivityTracker, formatLifetimeTokens, textResult } from "../entry/renderers.js";
-import { resolveAgentInvocationConfig, resolveJoinMode } from "../invocation-config.js";
+import { resolveAgentInvocationConfig } from "../invocation-config.js";
 import { gateOf, isResumable } from "../manager/manager-types.js";
 import { describeModel, findRegisteredModel, resolveModel } from "../model-resolver.js";
 import { checkModelScope } from "../model-scope.js";
@@ -34,25 +34,26 @@ import { renderAgentToolCall, renderAgentToolResult } from "./agent-tool-render.
 import { buildAgentToolDescription, buildAgentToolParams } from "./agent-tool-schema.js";
 import { resolveAndScopeModel } from "./subagent-tool-core.js";
 
-/** UI and presentation services required by the Agent tool for status updates and widgets. */
-export interface AgentToolPresentationDeps {
+/**
+ * Everything the Agent tool needs: UI surfaces for status and widgets, plus
+ * the execution, scheduling and lifecycle services to spawn or resume agents.
+ * One object, built once in index.ts — the deps exist so the tool can be
+ * exercised with fakes, not to split the contract.
+ */
+export interface AgentToolDeps {
+  pi: ExtensionAPI;
+  manager: AgentManager;
   agentActivity: Map<string, AgentActivity>;
   widget: AgentWidget;
   fleet: FleetList;
-  isShowCostEnabled: () => boolean;
-  getToolDescriptionMode: () => ToolDescriptionMode;
-}
-
-/** Execution, scheduling, and lifecycle services required to spawn or resume subagents. */
-export interface AgentToolSpawnDeps {
-  pi: ExtensionAPI;
-  manager: AgentManager;
   scheduler: SubagentScheduler;
   foregroundHandoffs: Map<string, () => void>;
   reloadCustomAgents: () => void;
   getBackgroundByDefault: () => boolean;
   isSchedulingEnabled: () => boolean;
   isWorktreeIsolationEnabled: () => boolean;
+  isShowCostEnabled: () => boolean;
+  getToolDescriptionMode: () => ToolDescriptionMode;
   getDefaultJoinMode: () => JoinMode;
   resumeTurnLimit: (record: AgentRecord, explicit?: number) => number | undefined;
   startBackgroundResume: (
@@ -65,9 +66,6 @@ export interface AgentToolSpawnDeps {
   resolveAgentRef: (ref: string) => AgentRecord | undefined;
   onPausedStateChanged?: (ctx: ExtensionContext, resumedParent?: AgentRecord) => Promise<void> | void;
 }
-
-/** Composite dependencies for creating the Agent tool (satisfies ISP via segregated sub-interfaces). */
-export interface AgentToolDeps extends AgentToolPresentationDeps, AgentToolSpawnDeps {}
 
 export function createAgentTool(deps: AgentToolDeps) {
   const {
@@ -380,7 +378,6 @@ export function createAgentTool(deps: AgentToolDeps) {
         const { state: resumeState, callbacks: resumeCallbacks } = createActivityTracker(resumeMaxTurns);
         resumeState.session = existing.session;
         agentActivity.set(existing.id, resumeState);
-        widget.markRunning(existing.id);
         widget.ensureTimer();
         fleet.ensureTimer();
         fleet.update();
@@ -394,7 +391,6 @@ export function createAgentTool(deps: AgentToolDeps) {
         } finally {
           if (wasPaused) await onPausedStateChanged?.(ctx, record ?? existing);
           agentActivity.delete(existing.id);
-          widget.markFinished(existing.id);
           fleet.onAgentFinished(existing.id);
         }
         if (!record) {
@@ -476,7 +472,7 @@ export function createAgentTool(deps: AgentToolDeps) {
           ...bgCallbacks,
         });
 
-        const joinMode = resolveJoinMode(getDefaultJoinMode(), true);
+        const joinMode = getDefaultJoinMode();
         const record = manager.getRecord(id);
         if (record && joinMode) {
           record.joinMode = joinMode;
@@ -608,7 +604,6 @@ export function createAgentTool(deps: AgentToolDeps) {
         if (handoffId !== undefined) foregroundHandoffs.delete(handoffId);
         if (fgId && !backgrounded) {
           agentActivity.delete(fgId);
-          widget.markFinished(fgId);
           fleet.onAgentFinished(fgId);
         }
       }

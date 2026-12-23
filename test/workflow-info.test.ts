@@ -41,6 +41,7 @@ describe("toWorkflowInfo", () => {
       endTime: 4000,
       agentCount: 2,
       doneCount: 1,
+      failedCount: 1,
       totalTokens: 10,
       totalToolCalls: 3,
       phaseLabel: "Scan (1/2)",
@@ -59,6 +60,11 @@ describe("toWorkflowInfo", () => {
       failedCount: 1, phaseLabel: "Scan (1/2)", description: "d", toolCallId: "tc-1",
       error: "boom",
     });
+  });
+
+  it("reads the cached failed count instead of re-folding the log", () => {
+    const info = toWorkflowInfo(task({ failedCount: 2, workflowProgress: [] }), 1500);
+    expect(info.failedCount).toBe(2);
   });
 
   it("omits every unknown value rather than carrying it as undefined", () => {
@@ -81,6 +87,7 @@ describe("toWorkflowDetail", () => {
     const detail = toWorkflowDetail(task({
       progressVersion: 7,
       agentCount: 2,
+      failedCount: 1,
       workflowProgress: progress,
     }));
 

@@ -25,7 +25,6 @@ function walk(value: unknown, path: string, seen: Set<object>): void {
   if (kind === "bigint") throw boundaryError("a BigInt", path);
   if (kind === "symbol") throw boundaryError("a symbol", path);
   if (kind === "function") throw boundaryError("a function", path);
-  if (kind !== "object") throw boundaryError(`a ${kind}`, path);
 
   const object = value as object;
   if (seen.has(object)) throw boundaryError("a circular structure", path);

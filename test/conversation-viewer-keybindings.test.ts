@@ -81,7 +81,10 @@ function createViewer(keybindings?: ViewerKeybindings) {
     fg: (_color: string, text: string) => text,
     bold: (text: string) => text,
   } as any;
-  const viewer = new ConversationViewer(tui, session, record, undefined, theme, vi.fn(), undefined, keybindings);
+  const viewer = new ConversationViewer(tui, session, record, undefined, theme, {
+    viewportRows: 10,
+    onBack: vi.fn(),
+  }, keybindings);
   viewer.render(80); // sets lastInnerW and scrolls to bottom (autoScroll)
   return viewer;
 }
@@ -159,38 +162,6 @@ describe("viewer-keys", () => {
     const keys = createViewerKeys(new KeybindingsManager(TUI_KEYBINDINGS, {}));
     expect(keys.top(CTRL_HOME)).toBe(true);
     expect(keys.bottom(CTRL_END)).toBe(true);
-  });
-
-  it("reports the jump-to-latest label from the resolved binding", () => {
-    expect(createViewerKeys().jumpToLatestLabel()).toBe("Ctrl+End");
-    expect(createViewerKeys(new KeybindingsManager(TUI_KEYBINDINGS, {})).jumpToLatestLabel()).toBe("Ctrl+End");
-    expect(createViewerKeys(createJumpRemap()).jumpToLatestLabel()).toBe("Ctrl+Right");
-  });
-
-  it("falls back to the stock label when a manager omits getKeys", () => {
-    const manager = createJumpRemap();
-    const matchesOnly: ViewerKeybindings = { matches: (data, id) => manager.matches(data, id) };
-    const keys = createViewerKeys(matchesOnly);
-    expect(keys.bottom(CTRL_RIGHT)).toBe(true);
-    expect(keys.jumpToLatestLabel()).toBe("Ctrl+End");
-  });
-
-  it("names the bare end alias when the jump binding is unbound", () => {
-    const manager = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.altScreen.bottom": [] });
-    expect(createViewerKeys(manager).jumpToLatestLabel()).toBe("End");
-  });
-
-  it("renders alt as option in the label only on macOS", () => {
-    const altBound = new KeybindingsManager(TUI_KEYBINDINGS, { "tui.altScreen.bottom": "alt+end" });
-    const original = Object.getOwnPropertyDescriptor(process, "platform");
-    try {
-      Object.defineProperty(process, "platform", { value: "darwin", configurable: true });
-      expect(createViewerKeys(altBound).jumpToLatestLabel()).toBe("Option+End");
-      Object.defineProperty(process, "platform", { value: "linux", configurable: true });
-      expect(createViewerKeys(altBound).jumpToLatestLabel()).toBe("Alt+End");
-    } finally {
-      if (original) Object.defineProperty(process, "platform", original);
-    }
   });
 
   it("expands on ctrl+o without a manager (hardcoded fallback)", () => {
@@ -288,90 +259,9 @@ describe("ConversationViewer custom keybindings", () => {
   });
 });
 
-function createFullscreenViewer(keybindings?: ViewerKeybindings) {
-  const tui = { mode: "fullscreen", terminal: { rows: 20, columns: 80 }, requestRender: vi.fn() } as any;
-  const messages = [{ role: "user", content: Array.from({ length: 100 }, (_, i) => `row-${i}`).join("\n") }];
-  const session = { messages, subscribe: vi.fn(() => vi.fn()) } as any;
-  const record = {
-    id: "fs-1",
-    type: "Explore",
-    description: "observe only",
-    status: "running",
-    toolUses: 0,
-    startedAt: Date.now(),
-  } as AgentRecord;
-  const theme = {
-    fg: (_color: string, text: string) => text,
-    bold: (text: string) => text,
-  } as any;
-  const steer = vi.fn();
-  const viewer = new ConversationViewer(tui, session, record, undefined, theme, vi.fn(), undefined, keybindings, steer);
-  return { viewer };
-}
-
-describe("ConversationViewer fullscreen jump keys", () => {
-  it("jumps to latest with a remapped tui.altScreen.bottom and labels the divider", () => {
-    const { viewer } = createFullscreenViewer(createJumpRemap());
-    viewer.render(80);
-    viewer.handleInput(UP); // scroll up -> stop following, divider appears
-
-    let out = viewer.render(80).join("\n");
-    expect(out).toContain("Jump to latest message");
-    expect(out).toContain("Ctrl+Right");
-    expect(out).not.toContain("Ctrl+End");
-
-    viewer.handleInput(CTRL_RIGHT);
-    out = viewer.render(80).join("\n");
-    expect(out).not.toContain("Jump to latest message");
-  });
-
-  it("scrolls to the top with a remapped tui.altScreen.top", () => {
-    const { viewer } = createFullscreenViewer(createJumpRemap());
-    viewer.render(80);
-    expect((viewer as any).scrollView.scrollTop).toBeGreaterThan(0);
-
-    viewer.handleInput(CTRL_LEFT);
-    viewer.render(80);
-    expect((viewer as any).scrollView.scrollTop).toBe(0);
-  });
-
-  it("does not jump on bare end while composing, but a remapped key still does", () => {
-    const { viewer } = createFullscreenViewer(createJumpRemap());
-    viewer.render(80);
-    viewer.handleInput(UP); // divider appears
-    viewer.handleInput("\r"); // open the steering composer
-
-    viewer.handleInput(END); // bare end is owned by the composer, must not jump
-    expect(viewer.render(80).join("\n")).toContain("Jump to latest message");
-
-    viewer.handleInput(CTRL_RIGHT); // the bound key jumps even while composing
-    expect(viewer.render(80).join("\n")).not.toContain("Jump to latest message");
-  });
-
-  it("keeps bare home scrolling to the top alongside a jump remap", () => {
-    const { viewer } = createFullscreenViewer(createJumpRemap());
-    viewer.render(80);
-    expect((viewer as any).scrollView.scrollTop).toBeGreaterThan(0);
-
-    viewer.handleInput(HOME);
-    viewer.render(80);
-    expect((viewer as any).scrollView.scrollTop).toBe(0);
-  });
-
-  it("jumps to latest on bare end when not composing", () => {
-    const { viewer } = createFullscreenViewer(createJumpRemap());
-    viewer.render(80);
-    viewer.handleInput(UP); // divider appears
-    expect(viewer.render(80).join("\n")).toContain("Jump to latest message");
-
-    viewer.handleInput(END);
-    expect(viewer.render(80).join("\n")).not.toContain("Jump to latest message");
-  });
-});
-
 describe("ConversationViewer expand toggle (ctrl+o)", () => {
-  /** Live viewer: running agent with stop/steer handlers, so composer and stop-arm interactions apply. */
-  function createLiveViewer(keybindings?: ViewerKeybindings, handlers: { onStop?: () => void; onSteer?: (message: string) => Promise<boolean> } = {}) {
+  /** Live viewer: running agent with a steer handler, so composer interactions apply. */
+  function createLiveViewer(keybindings?: ViewerKeybindings, handlers: { onSteer?: (message: string) => Promise<boolean> } = {}) {
     const tui = {
       terminal: { rows: 20, columns: 80 },
       requestRender: vi.fn(),
@@ -392,7 +282,10 @@ describe("ConversationViewer expand toggle (ctrl+o)", () => {
       fg: (_color: string, text: string) => text,
       bold: (text: string) => text,
     } as any;
-    const viewer = new ConversationViewer(tui, session, record, undefined, theme, vi.fn(), handlers.onStop, keybindings, handlers.onSteer);
+    const viewer = new ConversationViewer(tui, session, record, undefined, theme, {
+      viewportRows: 10,
+      onBack: vi.fn(),
+    }, keybindings, handlers.onSteer);
     viewer.render(80);
     return viewer;
   }
@@ -435,16 +328,4 @@ describe("ConversationViewer expand toggle (ctrl+o)", () => {
     expect((viewer as any).composer).toBeTruthy();
   });
 
-  it("disarms a pending stop", () => {
-    const onStop = vi.fn();
-    const viewer = createLiveViewer(undefined, { onStop });
-    viewer.handleInput("x");
-    expect((viewer as any).stopArmed).toBe(true);
-    viewer.handleInput(CTRL_O);
-    expect(expanded(viewer)).toBe(true);
-    viewer.handleInput("x");
-    expect(onStop).not.toHaveBeenCalled();
-    // Re-armed rather than fired — proof the toggle disarmed the first press.
-    expect((viewer as any).stopArmed).toBe(true);
-  });
 });

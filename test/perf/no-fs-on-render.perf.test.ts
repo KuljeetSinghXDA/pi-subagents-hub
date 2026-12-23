@@ -38,13 +38,13 @@ const { ConversationViewer } = await import("../../src/ui/conversation-viewer.js
 const { makeFleet, makeSession, mountViewer, mountWidget } = await import("../helpers/perf-fixtures.js");
 
 describe("a rendered frame touches no filesystem", () => {
-  it("AgentWidget.render", () => {
+  it("AgentWidget.update", () => {
     const w = mountWidget(AgentWidget, makeFleet({ running: 5, queued: 3, finished: 2 }));
-    w.render(); // construction and priming may legitimately read; the frame may not
+    w.update(); // construction and priming may legitimately read; the frame may not
     FS_CALLS.length = 0;
 
-    w.render();
-    w.render();
+    w.update();
+    w.update();
     w.dispose();
 
     expect(FS_CALLS).toEqual([]);

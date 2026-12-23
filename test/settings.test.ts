@@ -1,7 +1,22 @@
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, utimesSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
+
+/** Paths handed to `readFileSync`, for the memoization assertion below. */
+const { FS_READS } = vi.hoisted(() => ({ FS_READS: [] as string[] }));
+
+vi.mock("node:fs", async (importOriginal) => {
+  const actual = await importOriginal<typeof import("node:fs")>();
+  return {
+    ...actual,
+    readFileSync: (...args: unknown[]) => {
+      FS_READS.push(String(args[0]));
+      return (actual.readFileSync as (...a: unknown[]) => unknown)(...args);
+    },
+  };
+});
+
 import {
   applyAndEmitLoaded,
   applySettings,
@@ -166,6 +181,23 @@ describe("settings persistence", () => {
     expect(() => loadRequiredExtensionPaths(globalDir)).toThrow("must contain non-empty strings");
   });
 
+  it("memoizes requiredExtensions on the file's stat, so a spawn re-stats but does not re-read", () => {
+    writeGlobal({ requiredExtensions: ["/abs/policy.ts"] });
+    expect(loadRequiredExtensionPaths(globalDir)).toEqual(["/abs/policy.ts"]);
+
+    FS_READS.length = 0;
+    expect(loadRequiredExtensionPaths(globalDir)).toEqual(["/abs/policy.ts"]);
+    expect(FS_READS).toEqual([]);
+
+    // A changed file — new content, new mtime — is read again.
+    writeGlobal({ requiredExtensions: ["/abs/other.ts"] });
+    const later = new Date(Date.now() + 5000);
+    utimesSync(globalFile(), later, later);
+    FS_READS.length = 0;
+    expect(loadRequiredExtensionPaths(globalDir)).toEqual(["/abs/other.ts"]);
+    expect(FS_READS).toEqual([globalFile()]);
+  });
+
   it("round-trips values: saveSettings then loadSettings", () => {
     const settings = {
       maxConcurrent: 7,
@@ -209,14 +241,15 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({}); // unknown mode dropped
   });
 
-  it("reads the pre-mode agentMentions booleans as their modes", () => {
-    // The setting shipped as a boolean before `model` existed, so a config
-    // written then — or hand-written from the old README — must keep working.
-    // `true` meant "on", and on is now `model`.
+  it("drops the pre-mode agentMentions booleans rather than guessing a mode", () => {
+    // The setting shipped as a boolean before `model` existed. The spellings are
+    // no longer read: a dropped value leaves the default (`model`) in force,
+    // which is what `true` meant, and a `false` author is told by the README to
+    // write `off`.
     writeProject({ agentMentions: true } as any);
-    expect(loadSettings(projectDir)).toEqual({ agentMentions: "model" });
+    expect(loadSettings(projectDir)).toEqual({});
     writeProject({ agentMentions: false } as any);
-    expect(loadSettings(projectDir)).toEqual({ agentMentions: "off" });
+    expect(loadSettings(projectDir)).toEqual({});
   });
 
   it("round-trips rememberAgents (true and false); keeps boolean, drops non-boolean", () => {
@@ -495,12 +528,10 @@ describe("settings persistence", () => {
       expect(loadSettings(projectDir)).toEqual({});
     });
 
-    it("accepts `none` and `false` as the disabled fallback, nothing else", () => {
-      // Only the boolean needs an alias: it would otherwise be dropped, leaving
-      // the PERMISSIVE default while the author believed strict was on. Every
-      // string stays an agent name, so a mistaken "off" fails loudly at dispatch
-      // instead of meaning one thing here and another in the resolver.
-      for (const spelling of ["none", "NONE", " none ", false]) {
+    it("accepts only `none` spellings as the disabled fallback", () => {
+      // Every other value is an agent name, so a mistaken "off" fails loudly at
+      // dispatch instead of meaning one thing here and another in the resolver.
+      for (const spelling of ["none", "NONE", " none "]) {
         writeProject({ fallbackSubagent: spelling });
         expect(loadSettings(projectDir).fallbackSubagent?.toLowerCase()).toBe("none");
       }
@@ -508,9 +539,9 @@ describe("settings persistence", () => {
       expect(loadSettings(projectDir)).toEqual({ fallbackSubagent: "off" });
     });
 
-    it("drops values that aren't a string or `false`, without coercing them", () => {
+    it("drops values that aren't a string, without coercing them", () => {
       // String(["none"]) is "none" — coercing would silently enable strict mode.
-      for (const junk of [["none"], null, 42, true, {}]) {
+      for (const junk of [["none"], null, 42, true, false, {}]) {
         writeProject({ fallbackSubagent: junk });
         expect(loadSettings(projectDir)).toEqual({});
       }

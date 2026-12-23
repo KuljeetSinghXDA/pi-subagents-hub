@@ -23,15 +23,16 @@ import { createContext, Script } from "node:vm";
 /** A phase declared up front, so the UI can show it before any agent runs. */
 export interface WorkflowPhaseMeta {
   title: string;
+  /** Accepted for script compatibility; shown nowhere and ignored. */
   detail?: string;
-  /** Set when a phase pins a model; display-only, the runtime does not read it. */
+  /** Accepted for script compatibility; does not override the agent model. */
   model?: string;
 }
 
 export interface WorkflowMeta {
   name: string;
   description: string;
-  /** Shown in the saved-workflow listing. Not used by the runtime. */
+  /** Accepted for script compatibility; shown nowhere and ignored. */
   whenToUse?: string;
   phases?: WorkflowPhaseMeta[];
 }
@@ -298,9 +299,19 @@ export function extractMeta(source: string): MetaExtraction {
  * `renderCall` runs on every repaint, and extraction evaluates a literal in a
  * vm — cheap, but not free at that cadence. Keyed by the exact source, so an
  * edit-and-rerun cycle re-reads it and a hit is always the answer a fresh parse
- * would give.
+ * would give. Bounded, because a source can be 512 KB and a session may never
+ * render the same script twice: the oldest entries are evicted first.
  */
+const WORKFLOW_NAMES_CAP = 200;
 const workflowNames = new Map<string, string>();
+
+function cacheWorkflowName(source: string, name: string): void {
+  if (workflowNames.size >= WORKFLOW_NAMES_CAP) {
+    const oldest = workflowNames.keys().next().value;
+    if (oldest !== undefined) workflowNames.delete(oldest);
+  }
+  workflowNames.set(source, name);
+}
 
 /** The label a `SubagentWorkflow` call renders under, from whichever field it carries. */
 export function workflowCallName(args: { script?: string; scriptPath?: string; name?: string }): string {
@@ -313,13 +324,18 @@ export function workflowCallName(args: { script?: string; scriptPath?: string; n
     return args.name !== undefined && args.name !== "" ? args.name : "workflow";
   }
   const cached = workflowNames.get(source);
-  if (cached !== undefined) return cached;
+  if (cached !== undefined) {
+    // Refresh insertion order, so a repainted script stays hot while old ones age out.
+    workflowNames.delete(source);
+    workflowNames.set(source, cached);
+    return cached;
+  }
   let name = "workflow";
   try {
     name = extractMeta(source).meta.name;
   } catch {
     // An invalid script still gets a call line; `execute` reports why.
   }
-  workflowNames.set(source, name);
+  cacheWorkflowName(source, name);
   return name;
 }

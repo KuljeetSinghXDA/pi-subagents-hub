@@ -26,7 +26,7 @@ import {
   streamToOutputFile,
   writeInitialEntry,
 } from "./output-file.js";
-import { resolveResumeTurnLimit } from "./runner/runner-settings.js";
+import { resolveMaxTurns } from "./runner/runner-settings.js";
 import { formatQuestionCard, getForegroundOutcomeNote, getStatusNote, openQuestionsFooter, partialOutputSuffix } from "./status-note.js";
 import {
   answerNestedSchema,
@@ -135,6 +135,16 @@ function ownsRecord(record: AgentRecord | undefined, parentAgentId: string): rec
   return record?.parentAgentId === parentAgentId;
 }
 
+/** Fold a nested child's usage into every ancestor's record, up to the root. */
+function foldUsageIntoAncestors(manager: NestedAgentManager, parentAgentId: string, usage: LifetimeUsage): void {
+  for (let id: string | undefined = parentAgentId; id !== undefined; ) {
+    const ancestor = manager.getRecord(id);
+    if (!ancestor) break;
+    addUsage(ancestor.lifetimeUsage, usage);
+    id = ancestor.parentAgentId;
+  }
+}
+
 /**
  * Who can actually answer this child's question, computed rather than assumed:
  * the nearest live ancestor not currently waiting for a nested child.
@@ -227,13 +237,26 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     return getAvailableTypesIn(registry).filter(name => allowed === undefined || allowed.has(name));
   };
 
-  const registry = loadRegistry();
-  const available = availableIn(registry);
-  // Same list as the main session's Agent tool (#457); a "custom" description
-  // is written for the main session, so it counts as full here.
-  const typeList = available.length > 0
-    ? formatAgentTypeList(available, name => getAgentConfigIn(registry, name), getToolDescriptionMode() === "compact")
-    : "none";
+  // Only read the branch registry when the tool description/parameters are
+  // actually read: constructing the tools must not sweep the agent directories.
+  let initialRegistry: Map<string, AgentConfig> | undefined;
+  let initialSummary: { available: string; typeList: string } | undefined;
+  const describeInitial = () => {
+    if (initialSummary) return initialSummary;
+    if (!initialRegistry) initialRegistry = loadRegistry();
+    const registry = initialRegistry;
+    const available = availableIn(registry);
+    // Same list as the main session's Agent tool (#457); a "custom" description
+    // is written for the main session, so it counts as full here.
+    initialSummary = {
+      available: available.join(", ") || "none",
+      typeList: available.length > 0
+        ? formatAgentTypeList(available, name => getAgentConfigIn(registry, name), getToolDescriptionMode() === "compact")
+        : "none",
+    };
+    return initialSummary;
+  };
+  const foldUsage = (usage: LifetimeUsage) => foldUsageIntoAncestors(context.manager, context.parentAgentId, usage);
 
   /**
    * Resume a child whose record is gone — after a reload, or once this parent was
@@ -272,15 +295,12 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     try {
       const { record } = await whileWaiting(context, () => context.manager.spawnAndWait(context.pi, ctx, type, prompt, {
         description: `Resume ${saved.id ?? ref}`,
-        maxTurns: resolveResumeTurnLimit(getAgentConfigIn(registry, type)?.maxTurns, maxTurns, undefined),
-        onAssistantUsage: (usage) => {
-          for (let id: string | undefined = context.parentAgentId; id !== undefined; ) {
-            const ancestor = context.manager.getRecord(id);
-            if (!ancestor) break;
-            addUsage(ancestor.lifetimeUsage, usage);
-            id = ancestor.parentAgentId;
-          }
-        },
+        maxTurns: resolveMaxTurns(type, {
+          lookup: (name) => getAgentConfigIn(registry, name)?.maxTurns,
+          explicit: maxTurns,
+          resume: true,
+        }),
+        onAssistantUsage: foldUsage,
         depth: context.depth + 1,
         parentAgentId: context.parentAgentId,
         maxSubagentDepth: context.maxSubagentDepth,
@@ -297,31 +317,40 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
     }
   };
 
+  const buildParameters = () => Type.Object({
+    prompt: Type.String({ description: "Self-contained task for the nested agent." }),
+    description: Type.String({ description: "Short 3-5 word task description." }),
+    subagent_type: Type.String({ description: `Allowed nested agent type. Available: ${describeInitial().available}.` }),
+    model: Type.Optional(Type.String({ description: "Optional provider/model override." })),
+    thinking: Type.Optional(Type.String({ description: "Optional thinking level." })),
+    max_turns: Type.Optional(Type.Number({ minimum: 1 })),
+    run_in_background: Type.Optional(
+      Type.Boolean({
+        description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run in the background; you will receive a completion notification when it finishes (or can check with get_subagent_result).",
+      }),
+    ),
+    resume: Type.Optional(Type.String({ description: "Resume a nested agent owned by this parent, by the id reported on the `Agent ID:` line of its result." })),
+    isolated: Type.Optional(Type.Boolean()),
+    inherit_context: Type.Optional(Type.Boolean()),
+    ...isolationParam(isWorktreeIsolationEnabled()),
+  });
+  let agentParameters: ReturnType<typeof buildParameters> | undefined;
+
   const agentTool = defineTool({
     name: NESTED_TOOL_NAMES[0],
     label: "Agent",
-    description:
-      "Launch a child-safe nested subagent for bounded delegated work. " +
-      "Only use agent types allowed by this parent agent; nesting is depth-limited.\n\n" +
-      `Available agent types and the tools they have access to:\n${typeList}\n\n` +
-      "When run_in_background is true, you will receive a completion notification when it finishes; use get_subagent_result (wait: true) only if you need its output before continuing.",
-    parameters: Type.Object({
-      prompt: Type.String({ description: "Self-contained task for the nested agent." }),
-      description: Type.String({ description: "Short 3-5 word task description." }),
-      subagent_type: Type.String({ description: `Allowed nested agent type. Available: ${available.join(", ") || "none"}.` }),
-      model: Type.Optional(Type.String({ description: "Optional provider/model override." })),
-      thinking: Type.Optional(Type.String({ description: "Optional thinking level." })),
-      max_turns: Type.Optional(Type.Number({ minimum: 1 })),
-      run_in_background: Type.Optional(
-        Type.Boolean({
-          description: "Defaults to false for nested spawns — the call blocks and returns the child's result inline. Set true to run in the background; you will receive a completion notification when it finishes (or can check with get_subagent_result).",
-        }),
-      ),
-      resume: Type.Optional(Type.String({ description: "Resume a nested agent owned by this parent, by the id reported on the `Agent ID:` line of its result." })),
-      isolated: Type.Optional(Type.Boolean()),
-      inherit_context: Type.Optional(Type.Boolean()),
-      ...isolationParam(isWorktreeIsolationEnabled()),
-    }),
+    get description() {
+      return (
+        "Launch a child-safe nested subagent for bounded delegated work. " +
+        "Only use agent types allowed by this parent agent; nesting is depth-limited.\n\n" +
+        `Available agent types and the tools they have access to:\n${describeInitial().typeList}\n\n` +
+        "When run_in_background is true, you will receive a completion notification when it finishes; use get_subagent_result (wait: true) only if you need its output before continuing."
+      );
+    },
+    get parameters() {
+      if (!agentParameters) agentParameters = buildParameters();
+      return agentParameters;
+    },
     execute: async (_toolCallId, params, signal, _onUpdate, ctx) => {
       if (params.resume) {
         const existing = context.manager.getRecord(params.resume);
@@ -338,21 +367,16 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         // here against THIS branch's registry: the manager's own fallback reads
         // the process-global one, so a same-named main-config agent could
         // otherwise impose its `max_turns` on a nested resume (#423).
+        const resumeRegistry = loadRegistry();
         const resumed = await whileWaiting(context, () => context.manager.resume(params.resume!, params.prompt, signal, {
-          maxTurns: resolveResumeTurnLimit(
-            getAgentConfigIn(loadRegistry(), existing.type)?.maxTurns,
-            params.max_turns,
-            existing.invocation?.maxTurns,
-          ),
+          maxTurns: resolveMaxTurns(existing.type, {
+            lookup: (name) => getAgentConfigIn(resumeRegistry, name)?.maxTurns,
+            explicit: params.max_turns,
+            spawned: existing.invocation?.maxTurns,
+            resume: true,
+          }),
           maxTurnsResolved: true,
-          onAssistantUsage: (usage) => {
-            for (let id: string | undefined = context.parentAgentId; id !== undefined; ) {
-              const ancestor = context.manager.getRecord(id);
-              if (!ancestor) break;
-              addUsage(ancestor.lifetimeUsage, usage);
-              id = ancestor.parentAgentId;
-            }
-          },
+          onAssistantUsage: foldUsage,
         }));
         if (resumed) consumeTerminalResult(resumed);
         return resumed
@@ -439,14 +463,7 @@ export function createNestedSubagentTools(context: NestedToolContext): ToolDefin
         // great-grandchild from the only record anyone can see. (The live
         // widget/fleet counters read their own per-agent activity tracker, which
         // still sees only the top-level agent's own turns.)
-        onAssistantUsage: (usage) => {
-          for (let id: string | undefined = context.parentAgentId; id !== undefined; ) {
-            const ancestor = context.manager.getRecord(id);
-            if (!ancestor) break;
-            addUsage(ancestor.lifetimeUsage, usage);
-            id = ancestor.parentAgentId;
-          }
-        },
+        onAssistantUsage: foldUsage,
         depth: childDepth,
         parentAgentId: context.parentAgentId,
         maxSubagentDepth: context.maxSubagentDepth,
@@ -637,7 +654,6 @@ export function createAskAnswerTools(context: AskAnswerContext): ToolDefinition[
         question: params.question,
         ...(params.context !== undefined ? { context: params.context } : {}),
         ...(params.assumption !== undefined ? { assumption: params.assumption } : {}),
-        mode: "mailbox",
         state: "open",
         askedAt: Date.now(),
       };

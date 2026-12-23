@@ -226,11 +226,13 @@ function lintSchema(node: unknown, path: string): string | undefined {
 
   if (Array.isArray(node.required)) {
     const properties = isRecord(node.properties) ? node.properties : {};
+    const patterns = compilePatterns(node.patternProperties);
     for (const name of node.required) {
-      if (typeof name !== "string" || Object.hasOwn(properties, name)) continue;
+      if (typeof name !== "string") continue;
+      if (Object.hasOwn(properties, name) || patterns.some(pattern => pattern.test(name))) continue;
       return node.additionalProperties === false
         ? `${path}.required names "${name}", which neither properties nor patternProperties define, and additionalProperties is false`
-        : `${path}.required names "${name}", which has no properties entry — give it a schema or drop it from required`;
+        : `${path}.required names "${name}", which neither properties nor patternProperties define — give it a schema or drop it from required`;
     }
   }
 
@@ -255,6 +257,20 @@ function lintSchema(node: unknown, path: string): string | undefined {
     }
   }
   return undefined;
+}
+
+/** The regexes of a `patternProperties` map; malformed patterns are left for Ajv to reject. */
+function compilePatterns(patternProperties: unknown): RegExp[] {
+  if (!isRecord(patternProperties)) return [];
+  const patterns: RegExp[] = [];
+  for (const source of Object.keys(patternProperties)) {
+    try {
+      patterns.push(new RegExp(source));
+    } catch {
+      // An unparseable pattern defines nothing; Ajv reports it as a schema error.
+    }
+  }
+  return patterns;
 }
 
 /** Whether a JSON value is of a draft-07 `type`. Unknown types pass. */

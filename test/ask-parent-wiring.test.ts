@@ -250,7 +250,7 @@ describe("EXCLUDED_TOOL_NAMES and the root answer tool", () => {
       compactionCount: 0,
       parentAgentId: "parent-1",
       session: { steer: vi.fn() },
-      questions: [{ id: "q-1", question: "?", mode: "mailbox", state: "delivered", askedAt: 1 }],
+      questions: [{ id: "q-1", question: "?", state: "delivered", askedAt: 1 }],
     } as unknown as AgentRecord;
 
     const tool = createAnswerTool({

@@ -3,26 +3,17 @@
  */
 
 import { isTopLevelAgent } from "../../agent-manager.js";
-import { buildPhaseGroups, type PhaseGroup } from "../../workflow/progress.js";
 import { buildAgentHierarchy } from "../agent-tree.js";
 import type { FleetWorkflow } from "../fleet-list.js";
 import {
   type AgentHubDeps,
-  FINISHED_LINGER_MS,
   type HubEntry,
+  visibleWorkflows,
 } from "./hub-types.js";
 
 /** Live workflow runs, plus recently settled ones (same terms as the fleet list). */
 export function hubWorkflows(deps: AgentHubDeps): FleetWorkflow[] {
-  if (!deps.workflows) return [];
-  const now = Date.now();
-  return [...deps.workflows()]
-    .filter(run =>
-      run.status === "running"
-      || run.status === "paused"
-      || (run.completedAt != null && now - run.completedAt < FINISHED_LINGER_MS)
-    )
-    .sort((a, b) => a.startedAt - b.startedAt);
+  return visibleWorkflows(deps.workflows?.());
 }
 
 /**
@@ -88,10 +79,4 @@ export function hubEntryIndex(deps: AgentHubDeps, agentId: string, scopeId?: str
 export function hubRunIndex(deps: AgentHubDeps, runId: string, scopeId?: string): number {
   const entries = hubScopeEntries(deps, scopeId);
   return entries.findIndex(e => e.kind === "workflow" && e.workflow.id === runId);
-}
-
-/** The phase groups of a run whose row the window is opening on. */
-export function hubRunGroups(deps: AgentHubDeps, runId: string): PhaseGroup[] {
-  const source = deps.workflowRun?.(runId);
-  return source ? buildPhaseGroups(source.progress, source.meta?.phases) : [];
 }

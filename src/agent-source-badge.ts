@@ -40,8 +40,7 @@ export function sourceIndicator(cfg: AgentConfig | undefined): string {
  * glyph with no key (which is what `▪` was) or a key for a glyph that is not on
  * screen. A defaults-only roster returns "", and the caller omits the line.
  *
- * `source` is undefined for built-in defaults — the `"default"` member of the
- * union is declared but never assigned, since default-agents.ts sets only
+ * `source` is undefined for built-in defaults — default-agents.ts sets only
  * `isDefault` — so they contribute no key, matching their blank badge.
  */
 export function sourceLegend(cfgs: readonly (AgentConfig | undefined)[]): string {

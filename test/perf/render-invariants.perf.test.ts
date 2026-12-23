@@ -45,7 +45,7 @@ vi.mock("@earendil-works/pi-tui", async (importOriginal) => {
 // After the mock, so the subjects bind the counting versions.
 const { AgentWidget } = await import("../../src/ui/agent-widget.js");
 const { ConversationViewer } = await import("../../src/ui/conversation-viewer.js");
-const { makeActivity, makeFleet, makeSession, mountViewer, perfTheme, perfTui } = await import(
+const { makeFleet, makeSession, mountViewer, mountWidget } = await import(
   "../helpers/perf-fixtures.js"
 );
 
@@ -101,37 +101,30 @@ describe("ConversationViewer — cost stays linear in transcript length", () => 
   });
 });
 
-describe("AgentWidget — one frame does not rescan per agent", () => {
-  /** Renders one frame over `n` agents; returns how often the manager was asked. */
-  function listCallsPerRender(n: number): number {
-    const records = makeFleet({ running: n });
-    let listAgentsCalls = 0;
-    const manager = {
-      listAgents: () => {
-        listAgentsCalls++;
-        return records;
-      },
-    } as any;
-
-    const widget = new AgentWidget(manager, makeActivity(records), () => "all", () => false, () => false);
-    let factory: any;
-    widget.setUICtx({ setStatus: () => {}, setWidget: (_k: string, c: any) => { factory = c; } } as any);
-    widget.update();
-    const tui = perfTui();
-    factory?.(tui, perfTheme).render(); // prime
-    listAgentsCalls = 0;
-    factory?.(tui, perfTheme).render();
-    widget.dispose?.();
-    return listAgentsCalls;
+describe("AgentWidget — the status bar tick rescans once, and only writes on change", () => {
+  /** Two ticks over `n` agents; returns how often the manager was asked. */
+  function listCallsPerTick(n: number): number {
+    const w = mountWidget(AgentWidget, makeFleet({ running: n }));
+    w.resetCounts();
+    w.update();
+    w.update();
+    const calls = w.listAgentsCalls;
+    w.dispose();
+    return calls;
   }
 
-  // Today a render is exactly one scan (`update()` does the other). The bound is
-  // "a constant, and the same constant at 100 agents as at 1" — a per-agent
-  // lookup added to the row builder would break it, and collapsing the two
-  // remaining scans into one would not.
-  it("asks the manager for the agent list a constant number of times", () => {
-    expect(listCallsPerRender(1)).toBeLessThanOrEqual(2);
-    expect(listCallsPerRender(100)).toBeLessThanOrEqual(2);
-    expect(listCallsPerRender(100)).toBe(listCallsPerRender(1));
+  it("asks the manager for the agent list once per update, not per agent", () => {
+    expect(listCallsPerTick(1)).toBeLessThanOrEqual(2);
+    expect(listCallsPerTick(100)).toBeLessThanOrEqual(2);
+    expect(listCallsPerTick(100)).toBe(listCallsPerTick(1));
+  });
+
+  it("does not call setStatus again when the bar text is unchanged", () => {
+    const w = mountWidget(AgentWidget, makeFleet({ queued: 3 }));
+    w.resetCounts();
+    w.update();
+    w.update();
+    expect(w.setStatusCalls).toBe(0);
+    w.dispose();
   });
 });

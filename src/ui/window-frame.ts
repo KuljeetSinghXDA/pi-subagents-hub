@@ -10,20 +10,16 @@
  *
  * - {@link paneRightWidth} is the bar-partition invariant
  *   (`│` + cell + `│` + cell + `│` = width).
- * - {@link frameEdge} and {@link frameRow} are the window's edges and its
- *   padded content row.
+ * - {@link frameEdge} and {@link splitEdge} are the window's edges.
  * - {@link footerBand} is the two-slot band: the readout and the page's
  *   actions on the left, navigation and keys with the escape anchor on the
  *   right, fitted whole-hint by whole-hint.
  * - {@link paneBodyHeight} is the height basis, in viewport percent.
- * - {@link paneRule} is the titled rule between the panes: `├ ─ Phases ─┬─ …
- *   ─┤`, whose cells fill their pane widths the way the rows do.
- * - {@link paneGeometry} and {@link renderWindow} are the window itself: the
- *   split the hub's ` Agents ` pane established, and the row assembly (edges,
- *   full-width rows, pane rows, titled rules, the band rule, seams) both
- *   surfaces render through. A surface contributes CONTENT — cells, hints,
- *   pane bodies — and the window decides where it goes. Neither overlay does
- *   column math.
+ * - {@link renderWindow} is the window itself: the split the hub's ` Agents `
+ *   pane established, and the row assembly (edges, full-width rows, pane rows,
+ *   header rules, the band rule, seams) both surfaces render through. A
+ *   surface contributes CONTENT — cells, hints, pane bodies — and the window
+ *   decides where it goes. Neither overlay does column math.
  * - {@link windowRange} is the list windowing rule: the visible slice that
  *   keeps the selection centered and clamps at both ends.
  *
@@ -96,20 +92,6 @@ export const PI_PANE_BOX: PaneBox = {
   rightTee: "─",
 };
 
-/** The ASCII tier, one column per glyph so the bars stay aligned either way. */
-export const ASCII_PANE_BOX: PaneBox = {
-  topLeft: "+",
-  topRight: "+",
-  bottomLeft: "+",
-  bottomRight: "+",
-  horizontal: "-",
-  vertical: "|",
-  topTee: "+",
-  bottomTee: "+",
-  leftTee: "+",
-  rightTee: "+",
-};
-
 /**
  * The right cell's width, given the left cell's.
  *
@@ -121,21 +103,6 @@ export const ASCII_PANE_BOX: PaneBox = {
  */
 export function paneRightWidth(width: number, leftWidth: number, pad = 0): number {
   return Math.max(1, width - leftWidth - FRAME_BARS - 4 * pad);
-}
-
-/**
- * Inner width of a left pane that holds short labels.
- *
- * Fixed rather than proportional at usable sizes: the left cell holds a phase
- * title or an agent label and the right holds everything that needs room, so
- * a share of a wide terminal would only pad it. It gives way on a narrow one —
- * capped at a third of the cells so the right keeps twice as much, and at
- * `available - 1` so the right never loses its last column and the frame
- * cannot tear.
- */
-export function leftPaneWidth(width: number, maxLeft = 18, pad = 0): number {
-  const available = Math.max(2, width - FRAME_BARS - 4 * pad);
-  return Math.max(1, Math.min(maxLeft, Math.floor(available / 3), available - 1));
 }
 
 /**
@@ -181,98 +148,6 @@ export function splitEdge(
  */
 export function windowInnerWidth(width: number): number {
   return Math.max(0, width - 4);
-}
-
-/**
- * One padded content row: `│ content │`, the content clamped to `width - 4`
- * so the bars stay in their columns and the row never wraps. `border` stylizes
- * the bars, which each surface does with its own theme.
- */
-export function frameRow(
-  width: number,
-  content: string,
-  box: PaneBox,
-  border: (s: string) => string,
-  ellipsis = "…",
-): string {
-  const inner = windowInnerWidth(width);
-  const clamped = truncateToWidth(content, inner, ellipsis, true);
-  const gap = Math.max(0, inner - visibleWidth(clamped));
-  const l = box.leftVertical ?? box.vertical;
-  const r = box.rightVertical ?? box.vertical;
-  return `${border(l)} ${clamped}${" ".repeat(gap + 1)}${border(r)}`;
-}
-
-/**
- * One cell of a rule: ` Title ─────` — the three regions unstyled, so each
- * surface themes them its own way (the hub's panes want a segment per region).
- */
-export interface RuleCell {
-  /** The single column between the cell's bar and the title. */
-  lead: string;
-  /** The title, cut to the cell; absent when the cell carries no title. */
-  title?: string;
-  /** The space closing the title's region and the rule out to the cell width. */
-  rule: string;
-}
-
-/**
- * Where a title's padding sits when the title has to be cut to fit:
- * `outside` cuts the title alone and keeps the space either side of it,
- * `inside` cuts ` title ` as one string, so a title that overruns eats its own
- * leading column. Both fill the cell exactly; the retired inspector's segment
- * levels did the first and its log level the second, and both are pinned
- * byte-for-byte by their tests.
- */
-export type RuleTitlePadding = "outside" | "inside";
-
-/** One titled cell, cut to `width` with the ellipsis rather than left to overrun. */
-function titledRuleCell(width: number, title: string, box: PaneBox, ellipsis: string, padding: RuleTitlePadding): RuleCell {
-  // A cell this narrow has room for neither title nor rule; the bar padding
-  // alone is all that fits, and it is what the segment path used to clamp to.
-  if (width <= 1) return { lead: " ".repeat(Math.max(0, width)), rule: "" };
-  const measured = padding === "inside" ? ` ${title} ` : title;
-  const shown = stripTerminalSequences(truncateToWidth(measured, width - 2, ellipsis));
-  const tail = padding === "outside" ? 1 : 0;
-  return {
-    lead: " ",
-    title: shown,
-    rule: `${" ".repeat(tail)}${box.horizontal.repeat(Math.max(0, width - 1 - visibleWidth(shown) - tail))}`,
-  };
-}
-
-/**
- * The window's rule with the panes' titles in it:
- * `├ ─ Phases ─┬─ Verify · 1 agent ─┤`.
- *
- * `├` and `┤` close the line and the cells fill their pane widths exactly, so
- * the bars stay in the columns the rows above and below put them in. The tee
- * where the cells meet is `┬` when either cell is titled and the pane `│` when
- * neither is — the shape the hub titles its master cell in.
- */
-export function paneRule(options: {
-  leftWidth: number;
-  rightWidth: number;
-  box: PaneBox;
-  leftTitle?: string;
-  rightTitle?: string;
-  ellipsis?: string;
-  titlePadding?: RuleTitlePadding;
-}): { leftTee: string; left: RuleCell; tee: string; right: RuleCell; rightTee: string } {
-  const { box, leftTitle, leftWidth, rightWidth } = options;
-  const ellipsis = options.ellipsis ?? "…";
-  const padding = options.titlePadding ?? "outside";
-  const plain = (width: number): RuleCell => ({ lead: "", rule: box.horizontal.repeat(Math.max(0, width)) });
-  if (leftTitle === undefined && options.rightTitle === undefined) {
-    return { leftTee: box.leftTee, left: plain(leftWidth), tee: box.vertical, right: plain(rightWidth), rightTee: box.rightTee };
-  }
-  return {
-    leftTee: box.leftTee,
-    left: leftTitle === undefined ? plain(leftWidth) : titledRuleCell(leftWidth, leftTitle, box, ellipsis, padding),
-    tee: box.topTee,
-    right: options.rightTitle === undefined ? plain(rightWidth) : titledRuleCell(rightWidth, options.rightTitle, box, ellipsis, padding),
-    rightTee: box.rightTee,
-  };
 }
 
 /**
@@ -392,33 +267,12 @@ export interface PaneGeometry {
 }
 
 /**
- * The master/detail split at `width`. The hub takes its pane columns from
- * here, so the divider stays in one column across every window it draws.
- *
- * The master cell gives way on a narrow terminal the way {@link leftPaneWidth}
- * says: capped at a third of the cells, so the detail pane keeps twice the
- * room, and at least one column for itself. That is what stops a 12-column
- * window tearing when its two cells cannot both be full width.
- */
-export function paneGeometry(width: number, listWidth = MASTER_LIST_WIDTH, pad = PANE_PADDING): PaneGeometry {
-  return geometryForList(width, leftPaneWidth(width, listWidth, pad), pad);
-}
-
-/**
  * The hub's split: the master cell is pinned at {@link MASTER_LIST_WIDTH}
  * content columns at every two-pane width.
  *
  * The roster is identity — cursor, state glyph, name — so its cell is exactly
  * the 18 columns the spec gives it and the detail pane takes every column left
- * over. {@link paneGeometry}'s third-of-the-cells cap would shave the master to
- * 17 at 60 columns — the two-pane floor — before the two agree again from 61
- * up; that proportional policy
- * stays exported for the frame's own tests; nothing in src calls it.
- */
-/**
- * Clamp the master (roster) list content columns: minimum 18 columns,
- * maximum 50% of the window width, capped by available columns so the detail
- * pane never loses its last column.
+ * over.
  */
 export function clampMasterListWidth(
   width: number,
@@ -435,21 +289,9 @@ export function clampMasterListWidth(
 
 export function masterPaneGeometry(
   width: number,
-  listWidthOrPad?: number,
-  explicitPad?: number,
+  listWidth: number = MASTER_LIST_WIDTH,
+  pad = PANE_PADDING,
 ): PaneGeometry {
-  let listWidth: number | undefined;
-  let pad = PANE_PADDING;
-  if (explicitPad !== undefined) {
-    listWidth = listWidthOrPad;
-    pad = explicitPad;
-  } else if (listWidthOrPad !== undefined) {
-    if (listWidthOrPad <= 1) {
-      pad = listWidthOrPad;
-    } else {
-      listWidth = listWidthOrPad;
-    }
-  }
   const list = clampMasterListWidth(width, listWidth, pad);
   return geometryForList(width, list, pad);
 }
@@ -464,16 +306,15 @@ function geometryForList(width: number, list: number, pad: number): PaneGeometry
 /**
  * One row of a window, as content: the surface says what, the window says
  * where. `full` spans the frame's inner width, `split` puts a master cell
- * beside a detail cell, `titles` is the rule that names them, `band` the rule
- * above the footer (whose `┴` the divider ends at), and `headerRule` the rule
- * the detail pane opens with — `left` carries on the master cell beside it,
- * since the panes flow independently.
+ * beside a detail cell, `band` the rule above the footer (whose `┴` the
+ * divider ends at), and `headerRule` the rule the detail pane opens with —
+ * `left` carries on the master cell beside it, since the panes flow
+ * independently.
  */
 export type WindowRow =
   | { kind: "full"; cells: WorkflowCardLine }
   | { kind: "split"; left?: WorkflowCardLine; right?: WorkflowCardLine }
   | { kind: "headerRule"; left?: WorkflowCardLine }
-  | { kind: "titles"; left?: string; right?: string; padding?: RuleTitlePadding }
   | { kind: "band" };
 
 /** Measured width of a cell line. */
@@ -524,13 +365,6 @@ function bandRuleLine(inner: number, box: PaneBox, teeAt: number | undefined): W
   ];
 }
 
-/** One titled region of a rule, with the window's style roles. */
-function ruleCell(cell: RuleCell): WorkflowCardLine {
-  return cell.title === undefined
-    ? [{ text: cell.rule, color: "border" }]
-    : [{ text: cell.lead, color: "dim" }, { text: cell.title, color: "muted", bold: true }, { text: cell.rule, color: "border" }];
-}
-
 /**
  * The window, from the rows a surface contributed.
  *
@@ -542,12 +376,6 @@ function ruleCell(cell: RuleCell): WorkflowCardLine {
  * function with different rows.
  */
 export interface DividerHandleOptions {
-  /** First split row (0-based) where the handle glyph begins. */
-  startRow?: number;
-  /** End split row (0-based, exclusive) where the handle glyph ends. */
-  endRow?: number;
-  /** Custom glyph to render; defaults to shaded block "▒" (or "▓" if active). */
-  glyph?: string;
   /** Whether the handle is currently active/being dragged (highlights the handle). */
   active?: boolean;
 }
@@ -567,7 +395,7 @@ export function renderWindow(options: {
   dividerHandle?: boolean | DividerHandleOptions;
 }): WorkflowCardLine[] {
   const { width, box, panes } = options;
-  const isPi = (options.style === "pi" || options.style === undefined) && (box === PI_PANE_BOX || box.topLeft === "\u2594" || box.topLeft === "─");
+  const isPi = (options.style === "pi" || options.style === undefined) && (box === PI_PANE_BOX || box.topLeft === "\u2594");
   const ellipsis = options.ellipsis ?? "…";
   const edge = (text: string): WorkflowCardSegment => ({ text, color: "border" });
   const outerLeft: WorkflowCardSegment[] = isPi ? [{ text: " " }] : [edge(box.leftVertical ?? box.vertical)];
@@ -578,14 +406,11 @@ export function renderWindow(options: {
     ? options.rows.filter(r => r.kind === "split" || r.kind === "headerRule").length
     : 0;
   const handleSize = splitRowsCount >= 10 ? 5 : splitRowsCount >= 5 ? 3 : (splitRowsCount > 0 ? 1 : 0);
-  const defaultStart = Math.max(0, Math.floor((splitRowsCount - handleSize) / 2));
-  const handleStart = handleOpt.startRow ?? defaultStart;
-  const handleEnd = handleOpt.endRow ?? (handleStart + handleSize);
+  const handleStart = Math.max(0, Math.floor((splitRowsCount - handleSize) / 2));
+  const handleEnd = handleStart + handleSize;
   const handleActive = handleOpt.active ?? false;
-  const defaultGlyph = box === ASCII_PANE_BOX ? (handleActive ? "#" : ":") : (handleActive ? "▓" : "▒");
-  const handleGlyph = handleOpt.glyph ?? defaultGlyph;
   const handleBar: WorkflowCardSegment[] = [
-    { text: handleGlyph, color: handleActive ? "accent" : "muted", bold: handleActive },
+    { text: handleActive ? "▓" : "▒", color: handleActive ? "accent" : "muted", bold: handleActive },
   ];
   const rightCell = panes ? width - panes.leftCellWidth - FRAME_BARS : width - 2;
   const lines: WorkflowCardLine[] = [];
@@ -648,26 +473,6 @@ export function renderWindow(options: {
           : [...oLeft, ...headerRuleCell(width - 2, PANE_PADDING, box), ...oRight]);
         break;
       }
-      case "titles": {
-        // One rule, whether there are one or two cells to title: the pane `│`
-        // becomes a `┬` as soon as a title needs a cell to sit in.
-        const rule = paneRule({
-          leftWidth: panes ? panes.leftCellWidth : width - 2,
-          rightWidth: panes ? rightCell : 0,
-          box,
-          leftTitle: item.left,
-          rightTitle: item.right,
-          ellipsis,
-          titlePadding: item.padding ?? "outside",
-        });
-        const tee = edge(item.left !== undefined || item.right !== undefined ? box.topTee : box.vertical);
-        const leftTee = edge(isPi ? box.horizontal : rule.leftTee);
-        const rightTee = edge(isPi ? box.horizontal : rule.rightTee);
-        lines.push(panes
-          ? [leftTee, ...ruleCell(rule.left), tee, ...ruleCell(rule.right), rightTee]
-          : [leftTee, ...ruleCell(rule.left), rightTee]);
-        break;
-      }
       case "band":
         lines.push(isPi && panes
           ? bandRuleLine(width, box, panes.leftCellWidth + 1)
@@ -716,16 +521,13 @@ export function windowRange(selected: number, total: number, height: number): { 
  * ceiling the overlay host clips at, rather than losing its bottom edge to it.
  */
 export function paneBodyHeight(options: {
-  terminalRows: number | undefined;
+  terminalRows: number;
   viewportPct: number;
   chromeRows: number;
   min: number;
-  fallbackRows: number;
 }): number {
-  const { terminalRows } = options;
-  if (terminalRows === undefined) return options.fallbackRows;
   return Math.max(
     options.min,
-    Math.floor((terminalRows * options.viewportPct) / 100) - options.chromeRows,
+    Math.floor((options.terminalRows * options.viewportPct) / 100) - options.chromeRows,
   );
 }

@@ -32,12 +32,6 @@ export type ViewerKeybindingId =
 /** Structural subset of pi-tui's `KeybindingsManager` (which satisfies it). */
 export interface ViewerKeybindings {
   matches(data: string, keybinding: ViewerKeybindingId): boolean;
-  /**
-   * Resolved keys for a binding. Optional so structural doubles that only
-   * implement `matches` still satisfy the interface; the jump label then falls
-   * back to the stock key.
-   */
-  getKeys?(keybinding: ViewerKeybindingId): KeyId[];
 }
 
 export interface ViewerKeys {
@@ -48,28 +42,8 @@ export interface ViewerKeys {
   expand(data: string): boolean;
   /** Scroll to the start of the conversation (`tui.altScreen.top`). */
   top(data: string): boolean;
-  /** Jump to the latest message and resume following (`tui.altScreen.bottom`). */
+  /** Jump to the end of the conversation and resume following (`tui.altScreen.bottom`). */
   bottom(data: string): boolean;
-  /** Display label for the jump-to-latest key, e.g. `Ctrl+End`, for the divider. */
-  jumpToLatestLabel(): string;
-}
-
-/**
- * `ctrl+end` → `Ctrl+End`. The pure formatter pi uses (`formatKeyText`) lives in
- * an unexported submodule, and the exported hint helpers resolve the extension's
- * own package copy — whose global keybindings are empty — so they render without
- * the key (pi #4748). Formatting the injected manager's own resolved keys here
- * sidesteps both.
- */
-function formatKeyLabel(key: KeyId): string {
-  return key
-    .split("+")
-    .map(part => {
-      // `alt` reads as `option` on macOS, the way pi's own `formatKeyPart` renders it.
-      const display = process.platform === "darwin" && part.toLowerCase() === "alt" ? "option" : part;
-      return display.charAt(0).toUpperCase() + display.slice(1);
-    })
-    .join("+");
 }
 
 export function createViewerKeys(keybindings?: ViewerKeybindings): ViewerKeys {
@@ -84,14 +58,8 @@ export function createViewerKeys(keybindings?: ViewerKeybindings): ViewerKeys {
     // ctrl+o stays the resolved binding, the key pi's built-in renderers print
     // in their own collapsed previews.
     expand: (data) => matches(data, "app.tools.expand", "ctrl+o") || matchesKey(data, "o"),
-    // The configurable binding only; the home/end aliases stay at the call sites
-    // so the fullscreen "end only when not composing" rule is preserved.
+    // The configurable binding only; the home/end aliases stay at the call sites.
     top: (data) => matches(data, "tui.altScreen.top", "home"),
     bottom: (data) => matches(data, "tui.altScreen.bottom", "ctrl+end"),
-    jumpToLatestLabel: () => {
-      const keys = keybindings?.getKeys?.("tui.altScreen.bottom") ?? (["ctrl+end"] as KeyId[]);
-      // Unbound → the bare `end` alias is still live, so name it.
-      return keys.length > 0 ? formatKeyLabel(keys[0]) : "End";
-    },
   };
 }

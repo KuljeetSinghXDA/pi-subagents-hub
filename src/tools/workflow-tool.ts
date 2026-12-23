@@ -1,6 +1,6 @@
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { isAbsolute, join } from "node:path";
-import { defineTool, type ExtensionAPI, type ExtensionContext, getAgentDir } from "@earendil-works/pi-coding-agent";
+import { defineTool, type ExtensionAPI, type ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import type { AgentManager } from "../agent-manager.js";
@@ -39,7 +39,7 @@ import {
 } from "../workflow/task.js";
 import { workflowToolDescription } from "../workflow/tool-description.js";
 import { toWorkflowInfo, workflowArgs, workflowResult } from "../workflow-info.js";
-import { buildCompactTypeListText, buildTypeListText } from "./agent-tool-schema.js";
+import { buildTypeListText } from "./agent-tool-schema.js";
 
 export interface WorkflowToolDeps {
   pi: ExtensionAPI;
@@ -49,11 +49,6 @@ export interface WorkflowToolDeps {
   fleet: FleetList;
   outbox: CompletionOutbox;
   agentActivity: Map<string, AgentActivity>;
-  isWorkflowsEnabled: () => boolean;
-  isWorkflowsPinned: () => boolean;
-  setWorkflowsDisabledByCollision: () => void;
-  isWorktreeIsolationEnabled: () => boolean;
-  isSchedulingEnabled: () => boolean;
   /** Reload agent files from disk, so a run spawns children from the file as it is now (#483). */
   reloadCustomAgents: () => void;
   /** Track a detached run until it settles, for the headless drain. */
@@ -152,9 +147,10 @@ export function notifyWorkflowFinished(
   } catch {
     /* stale UI: the session these would redraw is gone */
   }
+  const now = Date.now();
   const result = workflowResultText(task);
   const message = {
-    content: formatWorkflowNotification(task),
+    content: formatWorkflowNotification(task, now, result),
     details: {
       id: task.id,
       description: `Workflow ${task.workflowName ?? task.id}`,
@@ -162,7 +158,7 @@ export function notifyWorkflowFinished(
       toolUses: task.totalToolCalls,
       turnCount: 0,
       totalTokens: task.totalTokens,
-      durationMs: elapsedMs(task, Date.now()),
+      durationMs: elapsedMs(task, now),
       error: task.error,
       // The details are what the expanded card reads, so they keep the whole
       // result; `formatWorkflowNotification` keeps its own cap for the model.
@@ -170,6 +166,81 @@ export function notifyWorkflowFinished(
     },
   };
   outbox.add({ ids: [task.id], build: () => message });
+}
+
+interface LaunchWorkflowInput {
+  pi: ExtensionAPI;
+  ctx: ExtensionContext;
+  manager: AgentManager;
+  agentActivity: Map<string, AgentActivity>;
+  workflowTasks: Map<string, WorkflowTask>;
+  widget: AgentWidget;
+  fleet: FleetList;
+  outbox: CompletionOutbox;
+  reloadCustomAgents: () => void;
+  /** A headless parent drains on this promise: it must outlive the tool call. */
+  trackRun?: (run: Promise<void>) => void;
+  script: string;
+  /** Source file to report, when the caller already has one. */
+  scriptPath?: string;
+  args?: unknown;
+  meta: WorkflowMeta;
+  toolCallId?: string;
+  /** The journal entries and run id to resume from, when relaunching. */
+  resume?: { entries: readonly WorkflowJournalEntry[]; from: string };
+}
+
+/**
+ * Persist a run's script and journal slot, register the task and start it.
+ *
+ * The one launch sequence: the tool call relaunches a settled run and `/continue`
+ * relaunches a parked one share it, so the persisted paths, task options, UI
+ * refresh and completion notification cannot drift apart between the two.
+ */
+function launchWorkflow(input: LaunchWorkflowInput): WorkflowTask {
+  const runId = workflowRunId();
+  let savedPath: string | undefined;
+  let journalPath: string | undefined;
+  try {
+    const dir = sessionTaskDir(input.ctx.cwd, input.ctx.sessionManager.getSessionId());
+    savedPath = join(dir, `${runId}.workflow.js`);
+    writeFileSync(savedPath, input.script, "utf-8");
+    journalPath = join(dir, `${runId}.workflow.jsonl`);
+  } catch (err) {
+    savedPath = undefined;
+    journalPath = undefined;
+    console.warn(`[pi-subagents-hub] could not persist workflow script: ${err instanceof Error ? err.message : String(err)}`);
+  }
+
+  const task = createWorkflowTask({
+    id: runId,
+    script: input.script,
+    scriptPath: input.scriptPath ?? savedPath,
+    args: input.args,
+    meta: input.meta,
+    toolCallId: input.toolCallId,
+    ...(journalPath !== undefined ? { journalPath } : {}),
+    ...(input.resume !== undefined && input.resume.entries.length > 0
+      ? { replay: input.resume.entries, resumedFrom: input.resume.from }
+      : {}),
+  });
+
+  input.workflowTasks.set(runId, task);
+  saveWorkflowRun(input.pi, task);
+  input.widget.update();
+  input.fleet.update();
+
+  const run = runWorkflowTask(
+    input.pi,
+    input.ctx,
+    input.manager,
+    input.agentActivity,
+    task,
+    input.reloadCustomAgents,
+  ).then(() => notifyWorkflowFinished(task, input.widget, input.fleet, input.outbox));
+  input.trackRun?.(run);
+  void run;
+  return task;
 }
 
 export interface RelaunchWorkflowDeps {
@@ -182,6 +253,8 @@ export interface RelaunchWorkflowDeps {
   fleet: FleetList;
   outbox: CompletionOutbox;
   reloadCustomAgents: () => void;
+  /** Track the detached run until it settles, for the headless drain. */
+  trackRun?: (run: Promise<void>) => void;
   entry: PausedWorkflowEntry;
 }
 
@@ -195,43 +268,27 @@ export async function relaunchWorkflowFromEntry(deps: RelaunchWorkflowDeps): Pro
     return false;
   }
 
-  const runId = workflowRunId();
-  let savedPath: string | undefined;
-  let journalPath: string | undefined;
-  try {
-    const dir = sessionTaskDir(ctx.cwd, ctx.sessionManager.getSessionId());
-    savedPath = join(dir, `${runId}.workflow.js`);
-    writeFileSync(savedPath, entry.script, "utf-8");
-    journalPath = join(dir, `${runId}.workflow.jsonl`);
-  } catch (err) {
-    savedPath = undefined;
-    journalPath = undefined;
-    console.warn(`[pi-subagents-hub] could not persist workflow script: ${err instanceof Error ? err.message : String(err)}`);
-  }
-
   const replay = entry.journalPath && existsSync(entry.journalPath)
     ? readJournal(entry.journalPath)
     : undefined;
 
-  const task = createWorkflowTask({
-    id: runId,
+  launchWorkflow({
+    pi,
+    ctx,
+    manager,
+    agentActivity,
+    workflowTasks,
+    widget,
+    fleet,
+    outbox,
+    reloadCustomAgents,
+    ...(deps.trackRun !== undefined ? { trackRun: deps.trackRun } : {}),
     script: entry.script,
-    scriptPath: savedPath,
     args: entry.args,
     meta,
     toolCallId: entry.toolCallId,
-    ...(journalPath !== undefined ? { journalPath } : {}),
-    ...(replay !== undefined && replay.length > 0 ? { replay, resumedFrom: entry.id } : {}),
+    ...(replay !== undefined ? { resume: { entries: replay, from: entry.id } } : {}),
   });
-
-  workflowTasks.set(runId, task);
-  saveWorkflowRun(pi, task);
-  widget.update();
-  fleet.update();
-
-  void runWorkflowTask(pi, ctx, manager, agentActivity, task, reloadCustomAgents).then(() =>
-    notifyWorkflowFinished(task, widget, fleet, outbox),
-  );
 
   return true;
 }
@@ -245,36 +302,17 @@ export function createWorkflowTool(deps: WorkflowToolDeps) {
     fleet,
     outbox,
     agentActivity,
-    isWorktreeIsolationEnabled,
-    isSchedulingEnabled,
     reloadCustomAgents,
     trackRun,
   } = deps;
-  // A headless parent drains on this promise: it must outlive the tool call.
-  const startRun = (run: Promise<void>): Promise<void> => {
-    trackRun?.(run);
-    return run;
-  };
-
-  const isolationGuideline = isWorktreeIsolationEnabled()
-    ? `\n- Use isolation: "worktree" to give the agent its own git worktree (safe parallel file modifications); leave it unset, or pass "off", for none. The worktree is removed when the agent finishes; if it made changes, they are committed to a branch and the branch is named in the result.`
-    : "";
-
-  const scheduleGuideline = isSchedulingEnabled()
-    ? `\n- Use \`schedule\` only when the user explicitly asked for scheduled / recurring / delayed execution (e.g. "every Monday", "in an hour"). Don't auto-schedule from vague intent like "monitor X" — run once now or ask.`
-    : "";
 
   const renderToolDescriptionTemplate = (template: string): string => {
     const vars: Record<string, () => string> = {
       typeList: buildTypeListText,
-      compactTypeList: buildCompactTypeListText,
-      agentDir: getAgentDir,
-      isolationGuideline: () => isolationGuideline,
-      scheduleGuideline: () => scheduleGuideline,
     };
     return template.replace(/\{\{(\w+)\}\}/g, (raw, name: string) => {
       if (vars[name]) return vars[name]();
-      console.warn(`[pi-subagents-hub] agent-tool-description.md: unknown placeholder ${raw} left as-is`);
+      console.warn(`[pi-subagents-hub] SubagentWorkflow tool description: unknown placeholder ${raw} left as-is`);
       return raw;
     });
   };
@@ -359,9 +397,17 @@ export function createWorkflowTool(deps: WorkflowToolDeps) {
     },
 
     execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
-      // The session's saved records too: a run from before a reload or a
-      // restart is no longer in memory, but its journal still is on disk.
-      const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks, latestWorkflowRunEntries(ctx.sessionManager.getBranch()));
+      // Only walk the session branch when a resume was actually asked for.
+      const resumeRunId = params.resumeFromRunId?.trim();
+      const resumeFrom = resumeRunId !== undefined && resumeRunId !== ""
+        ? resolveResumeTarget(
+            params.resumeFromRunId,
+            workflowTasks,
+            // The session's saved records too: a run from before a reload or a
+            // restart is no longer in memory, but its journal still is on disk.
+            latestWorkflowRunEntries(ctx.sessionManager.getBranch()),
+          )
+        : undefined;
       if (resumeFrom !== undefined && !resumeFrom.ok) return textResult(resumeFrom.message);
 
       const resolved = resolveWorkflowScript(
@@ -380,45 +426,34 @@ export function createWorkflowTool(deps: WorkflowToolDeps) {
         return textResult(err instanceof Error ? err.message : String(err));
       }
 
-      const runId = workflowRunId();
-      let savedPath: string | undefined;
-      let journalPath: string | undefined;
-      try {
-        const dir = sessionTaskDir(ctx.cwd, ctx.sessionManager.getSessionId());
-        savedPath = join(dir, `${runId}.workflow.js`);
-        writeFileSync(savedPath, resolved.script, "utf-8");
-        journalPath = join(dir, `${runId}.workflow.jsonl`);
-      } catch (err) {
-        savedPath = undefined;
-        journalPath = undefined;
-        console.warn(`[pi-subagents-hub] could not persist workflow script: ${err instanceof Error ? err.message : String(err)}`);
-      }
-
       const replay = resumeFrom !== undefined ? readJournal(resumeFrom.journalPath) : undefined;
-
-      const task = createWorkflowTask({
-        id: runId,
+      const task = launchWorkflow({
+        pi,
+        ctx,
+        manager,
+        agentActivity,
+        workflowTasks,
+        widget,
+        fleet,
+        outbox,
+        reloadCustomAgents,
+        ...(trackRun !== undefined ? { trackRun } : {}),
         script: resolved.script,
-        scriptPath: resolved.scriptPath ?? savedPath,
+        ...(resolved.scriptPath !== undefined ? { scriptPath: resolved.scriptPath } : {}),
         args: params.args,
         meta,
         toolCallId,
-        ...(journalPath !== undefined ? { journalPath } : {}),
-        ...(replay !== undefined && replay.length > 0 ? { replay, resumedFrom: resumeFrom!.runId } : {}),
+        ...(resumeFrom !== undefined && replay !== undefined
+          ? { resume: { entries: replay, from: resumeFrom.runId } }
+          : {}),
       });
-      workflowTasks.set(runId, task);
-      saveWorkflowRun(pi, task);
-      widget.update();
-      fleet.update();
-
-      void startRun(runWorkflowTask(pi, ctx, manager, agentActivity, task, reloadCustomAgents).then(() => notifyWorkflowFinished(task, widget, fleet, outbox)));
 
       return {
         content: [{
           type: "text" as const,
           text:
             `Workflow "${meta.name}" started in the background.\n` +
-            `Task ID: ${runId}\n` +
+            `Task ID: ${task.id}\n` +
             (task.scriptPath ? `Script: ${task.scriptPath}\n` : "") +
             (task.resumedFrom !== undefined
               ? `Resuming ${task.resumedFrom}: ${task.replay?.length ?? 0} recorded call(s) available to replay.\n`
@@ -428,7 +463,7 @@ export function createWorkflowTool(deps: WorkflowToolDeps) {
             `\nYou will be notified when it finishes — do NOT poll or sleep waiting for it.\n` +
             `To iterate, edit the script file and call SubagentWorkflow again with scriptPath.`,
         }],
-        details: { taskId: runId },
+        details: { taskId: task.id },
       };
     },
   });
@@ -579,9 +614,10 @@ export function runWorkflowFlag(
       try {
         widget.update();
         fleet.update();
+        const result = workflowResultText(task);
         pi.sendMessage({
           customType: "workflow-result",
-          content: formatWorkflowNotification(task),
+          content: formatWorkflowNotification(task, Date.now(), result),
           display: false,
         }, { deliverAs: "nextTurn" });
       } catch { /* stale pi */ }

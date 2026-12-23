@@ -164,8 +164,6 @@ export interface WorkflowSpawnResult {
    * budget counts output, and a fan-out's re-sent input would swamp it.
    */
   outputTokens?: number;
-  /** Whether the child needed an extra prompt to produce its structured answer. */
-  structuredRetried?: boolean;
   /** Tools executed during this invocation only. */
   toolCalls?: number;
   /**

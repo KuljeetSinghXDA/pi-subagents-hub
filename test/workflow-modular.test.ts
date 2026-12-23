@@ -17,13 +17,13 @@ describe("WorkflowReplayEngine", () => {
     ];
 
     const engine = new WorkflowReplayEngine(entries);
-    expect(engine.isPrefixIntact).toBe(true);
-
     const match = engine.match("p1", "key-1");
     expect(match).toBeDefined();
     expect(match?.text).toBe("hello world");
     expect(engine.replayedCount).toBe(1);
-    expect(engine.isPrefixIntact).toBe(true);
+    // Still intact: the same entry matches again rather than going quiet.
+    expect(engine.match("p1", "key-1")?.text).toBe("hello world");
+    expect(engine.replayedCount).toBe(2);
   });
 
   it("declines replay prefix up front if entries include resumed", () => {
@@ -39,7 +39,6 @@ describe("WorkflowReplayEngine", () => {
     ];
 
     const engine = new WorkflowReplayEngine(entries);
-    expect(engine.isPrefixIntact).toBe(false);
     expect(engine.match("p1", "key-1")).toBeUndefined();
   });
 
@@ -56,7 +55,8 @@ describe("WorkflowReplayEngine", () => {
 
     const engine = new WorkflowReplayEngine(entries);
     expect(engine.match("p1", "wrong-key")).toBeUndefined();
-    expect(engine.isPrefixIntact).toBe(false);
+    // The valid match that would have worked before the miss is now declined.
+    expect(engine.match("p1", "key-1")).toBeUndefined();
   });
 
   it("invalidates prefix if replayed text fails schema validation", () => {
@@ -81,7 +81,8 @@ describe("WorkflowReplayEngine", () => {
     const engine = new WorkflowReplayEngine(entries);
     const match = engine.match("p1", "key-1", compiled.compiled);
     expect(match).toBeUndefined();
-    expect(engine.isPrefixIntact).toBe(false);
+    // The schema miss invalidated the prefix, so the plain match is declined too.
+    expect(engine.match("p1", "key-1")).toBeUndefined();
   });
 });
 

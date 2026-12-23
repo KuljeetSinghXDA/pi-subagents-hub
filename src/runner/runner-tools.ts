@@ -21,7 +21,7 @@ import {
   SCOPE_GATE_NAME,
 } from "./extension-scope.js";
 import type { PreparedNestedTools } from "./runner-prompt.js";
-import { resolveDefaultModel } from "./runner-settings.js";
+import { resolveConfiguredModel, resolveDefaultModel } from "./runner-settings.js";
 import { EXCLUDED_TOOL_NAMES, type RunOptions } from "./runner-types.js";
 
 export interface SessionToolLoadout {
@@ -49,25 +49,21 @@ export function resolveRunModel(
   options: RunOptions,
 ): ReturnType<typeof resolveDefaultModel> {
   if (options.resumeSessionFile !== undefined) return options.model;
-  let model = options.model ?? resolveDefaultModel(
-    ctx.model, ctx.modelRegistry, agentConfig?.model,
-  );
-  if (!options.model && !agentConfig?.model) {
+  if (options.model) return options.model;
+
+  const resolved = resolveConfiguredModel(ctx.modelRegistry, agentConfig?.model);
+  let model = resolved.model ?? ctx.model;
+  if (!agentConfig?.model) {
     const defaultModel = settingsManager.getDefaultModel?.();
     if (defaultModel) {
       const provider = settingsManager.getDefaultProvider?.() ?? ctx.model?.provider ?? "";
       const found = ctx.modelRegistry.find(provider, defaultModel);
       if (found) model = found;
     }
-  }
-
-  if (!options.model && agentConfig?.model && resolveDefaultModel(undefined, ctx.modelRegistry, agentConfig.model) === undefined) {
-    const slashIdx = agentConfig.model.indexOf("/");
-    const notFound = slashIdx === -1
-      || !ctx.modelRegistry.find(agentConfig.model.slice(0, slashIdx), agentConfig.model.slice(slashIdx + 1));
+  } else if (resolved.model === undefined && resolved.reason !== undefined) {
     options.onToolActivity?.({
       type: "warning",
-      toolName: `model-error:model "${agentConfig.model}" pinned by agent "${type}" is ${notFound ? "not a known model" : "unavailable (provider not authenticated or model disabled)"} — running on the parent model instead`,
+      toolName: `model-error:model "${agentConfig.model}" pinned by agent "${type}" is ${resolved.reason === "not-found" ? "not a known model" : "unavailable (provider not authenticated or model disabled)"} — running on the parent model instead`,
     });
   }
 
@@ -121,33 +117,31 @@ export function buildSessionToolLoadout(
 
   // As in Claude Code, refuse an agent whose `tools:` list resolved to nothing
   if (options.resumeSessionFile === undefined) {
-    const loadedNames = new Set(
-      loader
-        .getExtensions()
-        .extensions.filter((e) => e.path !== `<inline:${SCOPE_GATE_NAME}>`)
-        .flatMap((e) => extensionCanonicalNames(e.path)),
-    );
     const unrecognized = agentConfig?.builtinToolNames?.filter((n) => !BUILTIN_TOOL_NAMES.includes(n)) ?? [];
-    const unmatched = [...extNames].filter((n) => !loadedNames.has(n));
-    const extensionToolsPossible =
-      loadedNames.size > 0 &&
-      (extNames.size === 0 || unmatched.length < extNames.size || !!mcpToolPatterns);
-    if (
-      (unrecognized.length > 0 || unmatched.length > 0) &&
-      toolNames.every((n) => !BUILTIN_TOOL_NAMES.includes(n) || disallowedSet?.has(n)) &&
-      readmitToolNames.size === 0 &&
-      !extensionToolsPossible
-    ) {
-      const reasons = [
-        unrecognized.length > 0 ? `unrecognized [${unrecognized.join(", ")}]` : "",
-        unmatched.length > 0
-          ? `recognized but matched no tools in this session [${unmatched.map((n) => `ext:${n}`).join(", ")}]`
-          : "",
-      ].filter(Boolean);
-      throw new Error(
-        `Agent '${type}' would be spawned with zero tools — refusing. Its tools list resolved to nothing: ` +
-          `${reasons.join("; ")}. Fix the agent's tools frontmatter or pass a different subagent_type.`,
+    const noBuiltinTools = toolNames.every((n) => !BUILTIN_TOOL_NAMES.includes(n) || disallowedSet?.has(n));
+    if (noBuiltinTools && readmitToolNames.size === 0 && (unrecognized.length > 0 || extNames.size > 0)) {
+      const loadedNames = new Set(
+        loader
+          .getExtensions()
+          .extensions.filter((e) => e.path !== `<inline:${SCOPE_GATE_NAME}>`)
+          .flatMap((e) => extensionCanonicalNames(e.path)),
       );
+      const unmatched = [...extNames].filter((n) => !loadedNames.has(n));
+      const extensionToolsPossible =
+        loadedNames.size > 0 &&
+        (extNames.size === 0 || unmatched.length < extNames.size || !!mcpToolPatterns);
+      if ((unrecognized.length > 0 || unmatched.length > 0) && !extensionToolsPossible) {
+        const reasons = [
+          unrecognized.length > 0 ? `unrecognized [${unrecognized.join(", ")}]` : "",
+          unmatched.length > 0
+            ? `recognized but matched no tools in this session [${unmatched.map((n) => `ext:${n}`).join(", ")}]`
+            : "",
+        ].filter(Boolean);
+        throw new Error(
+          `Agent '${type}' would be spawned with zero tools — refusing. Its tools list resolved to nothing: ` +
+            `${reasons.join("; ")}. Fix the agent's tools frontmatter or pass a different subagent_type.`,
+        );
+      }
     }
   }
 

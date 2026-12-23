@@ -2,8 +2,8 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { registerAgents } from "../src/agent-types.js";
 import subagentsExtension from "../src/index.js";
 import type { AgentConfig, AgentRecord } from "../src/types.js";
-import { ConversationViewer } from "../src/ui/conversation-viewer.js";
 import { FleetList, type FleetUICtx } from "../src/ui/fleet-list.js";
+import { agentHeaderLines } from "../src/ui/hub/hub-headers.js";
 
 const TYPE = "colored-reviewer";
 const DISPLAY_NAME = "Code Reviewer";
@@ -192,23 +192,14 @@ describe("custom agent color runtime surfaces", () => {
     }
   });
 
-  it("renders the conversation viewer header with the display name and color", () => {
+  it("renders the hub's agent header with the display name and color", () => {
     const record = makeRecord();
-    const viewer = new ConversationViewer(
-      { terminal: { rows: 30, columns: 120 }, requestRender: vi.fn() } as unknown as ConstructorParameters<typeof ConversationViewer>[0],
-      record.session!,
-      record,
-      undefined,
-      theme,
-      vi.fn(),
-    );
+    const output = agentHeaderLines({ record, activity: undefined, width: 120, th: theme as any })
+      .flat()
+      .map(segment => segment.text)
+      .join("");
 
-    try {
-      const output = viewer.render(120).join("\n");
-      expect(output).toContain(DISPLAY_NAME);
-      expect(output).toContain(PURPLE_BACKGROUND);
-    } finally {
-      viewer.dispose();
-    }
+    expect(output).toContain(DISPLAY_NAME);
+    expect(output).toContain(PURPLE_BACKGROUND);
   });
 });

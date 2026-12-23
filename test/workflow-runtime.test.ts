@@ -1,5 +1,6 @@
 import { describe, expect, it, vi } from "vitest";
 import type { WorkflowJournalEntry } from "../src/workflow/journal.js";
+import { compileJsonSchema } from "../src/workflow/json-schema.js";
 import { buildPhaseGroups, type WorkflowAgentEntry, type WorkflowEntry } from "../src/workflow/progress.js";
 import {
   assertBoundarySafe,
@@ -15,6 +16,11 @@ import {
   type WorkflowSpawnResult,
   workflowConcurrency,
 } from "../src/workflow/runtime.js";
+
+vi.mock("../src/workflow/json-schema.js", async (importOriginal) => {
+  const actual = await importOriginal<Record<string, unknown>>();
+  return { ...actual, compileJsonSchema: vi.fn(actual.compileJsonSchema as (schema: unknown) => unknown) };
+});
 
 const HEAD = 'export const meta = { name: "probe", description: "a test workflow" };\n';
 
@@ -1214,6 +1220,23 @@ describe("structured output", () => {
 
     expect(stub.calls[0].schema).toBeDefined();
     expect(stub.calls[0].schema?.schema).toEqual(FINDINGS);
+  });
+
+  it("compiles a shared schema once for the whole fan-out", async () => {
+    // Every agent in a fan-out asking for the same schema must not pay for a
+    // fresh Ajv compile apiece.
+    const stub = stubHost(() => ({ ok: true, text: '{"findings":[]}' }));
+    const compile = vi.mocked(compileJsonSchema);
+    // The mock is module-wide; count only this run's compiles.
+    compile.mockClear();
+    const result = await run(
+      `return await parallel([0, 1, 2].map(i => () => agent('go ' + i, { schema: ${schemaLiteral} })));`,
+      { host: stub.host },
+    );
+
+    expect(result.status).toBe("completed");
+    expect(stub.calls).toHaveLength(3);
+    expect(compile).toHaveBeenCalledTimes(1);
   });
 
   it("fails the call when the host returns prose instead", async () => {

@@ -1,5 +1,6 @@
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
+import { NOTIFICATION_MESSAGE_TYPE } from "../agent-record-entry.js";
 import { getStatusNote } from "../status-note.js";
 import type { AgentRecord, NotificationDetails } from "../types.js";
 import { type AgentActivity, type AgentDetails, formatCost, formatTokens, formatTurns, type Theme } from "../ui/agent-widget.js";
@@ -192,7 +193,7 @@ export { FOREIGN_WORKFLOW_TOOL_NAMES, WORKFLOW_ENTRY_TYPE, type WorkflowEntryDat
  */
 export function registerSubagentRenderers(pi: ExtensionAPI, isShowCost: () => boolean): void {
   pi.registerMessageRenderer<NotificationDetails>(
-    "subagent-notification",
+    NOTIFICATION_MESSAGE_TYPE,
     (message, { expanded }, theme) => {
       const d = message.details;
       if (!d) return undefined;

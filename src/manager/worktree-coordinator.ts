@@ -18,10 +18,6 @@ export interface WorktreeSetupResult {
 export class WorktreeCoordinator {
   private readonly worktreeRepos = new Set<string>();
 
-  get repos(): ReadonlySet<string> {
-    return this.worktreeRepos;
-  }
-
   async setup(
     pi: ExtensionAPI,
     baseCwd: string,
@@ -81,13 +77,10 @@ export class WorktreeCoordinator {
     return wtResult;
   }
 
-  pruneAll(pi?: ExtensionAPI, fallbackCwd = process.cwd()): void {
-    if (!pi) return;
-    const prune = (repo: string) => {
-      pruneWorktrees(pi, repo).catch(() => {});
-    };
-    prune(fallbackCwd);
-    for (const repo of this.worktreeRepos) prune(repo);
+  /** Prune only the repos a worktree was created in, deduped; returns the prune promises. */
+  pruneAll(pi?: ExtensionAPI): Promise<void>[] {
+    if (!pi) return [];
+    return [...new Set(this.worktreeRepos)].map(repo => pruneWorktrees(pi, repo).catch(() => {}));
   }
 }
 

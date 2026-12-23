@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { expect, it, vi } from "vitest";
 import { WorktreeCoordinator } from "../src/manager/worktree-coordinator.js";
 import type { AgentRecord } from "../src/types.js";
-import { cleanupWorktree } from "../src/worktree.js";
+import { cleanupWorktree, createWorktree, pruneWorktrees } from "../src/worktree.js";
 
 vi.mock("../src/worktree.js", () => ({
   cleanupWorktree: vi.fn(),
@@ -23,4 +23,29 @@ it("shows the recovery path when preservation kept files without a branch", asyn
   expect(record.result).toContain("Automatic preservation failed");
   expect(record.result).toContain("/retained/agent");
   expect(record.result).not.toContain("Changes saved to branch");
+});
+
+it("prunes only the recorded repos, deduped, and returns the promises", async () => {
+  vi.mocked(createWorktree).mockResolvedValue({
+    path: "/wt/copy",
+    branch: "pi-agent-x",
+    baseSha: "base",
+    workPath: "/wt/copy",
+  });
+  vi.mocked(pruneWorktrees).mockClear().mockResolvedValue(undefined);
+  const coordinator = new WorktreeCoordinator();
+  await coordinator.setup({} as ExtensionAPI, "/repo-a", "one");
+  await coordinator.setup({} as ExtensionAPI, "/repo-a", "two");
+  await coordinator.setup({} as ExtensionAPI, "/repo-b", "three");
+
+  vi.mocked(pruneWorktrees).mockClear();
+  const pi = {} as ExtensionAPI;
+  const pending = coordinator.pruneAll(pi);
+  expect(pending).toHaveLength(2);
+  expect(typeof pending[0]?.then).toBe("function");
+  await Promise.all(pending);
+  expect(vi.mocked(pruneWorktrees).mock.calls).toEqual([
+    [pi, "/repo-a"],
+    [pi, "/repo-b"],
+  ]);
 });

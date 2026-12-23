@@ -1,9 +1,7 @@
 import { describe, expect, it } from "vitest";
-import type { AgentManager } from "../src/agent-manager.js";
 import type { AgentRecord } from "../src/types.js";
-import { type AgentActivity, AgentWidget } from "../src/ui/agent-widget.js";
+import type { AgentActivity } from "../src/ui/agent-widget.js";
 import { agentHeaderLines } from "../src/ui/hub/hub-headers.js";
-import { buildOwnIdentityLines } from "../src/ui/viewer/viewer-chrome.js";
 import { clearDurableContextUsage, type SessionLike, setDurableContextUsage } from "../src/usage.js";
 
 const theme = { fg: (_color: string, text: string) => text, bold: (text: string) => text };
@@ -25,13 +23,8 @@ function recordWithSession(session?: SessionLike): AgentRecord {
 }
 
 function contextText(record: AgentRecord, activity?: AgentActivity): string[] {
-  const tracker = new Map<string, AgentActivity>(activity ? [[record.id, activity]] : []);
-  const manager = { listAgents: () => [record] } as unknown as AgentManager;
-  const widget = new AgentWidget(manager, tracker);
   return [
-    widget.renderWidget({ terminal: { columns: 300, rows: 40 } }, theme).join("\n"),
     agentHeaderLines({ record, activity, width: 300, th: theme }).flat().map(segment => segment.text).join(""),
-    buildOwnIdentityLines(record, activity, theme, false).join("\n"),
   ];
 }
 
@@ -83,8 +76,7 @@ describe("UI context session selection", () => {
     for (const text of contextText(record)) expect(text).toContain("80%");
     record.status = "completed";
     record.completedAt = Date.now();
-    const completed = contextText(record).slice(1); // Finished widget lines intentionally omit context.
-    for (const text of completed) expect(text).toContain("80%");
+    for (const text of contextText(record)) expect(text).toContain("80%");
     clearDurableContextUsage(session);
     for (const text of contextText(record)) expect(text).not.toContain("%");
   });

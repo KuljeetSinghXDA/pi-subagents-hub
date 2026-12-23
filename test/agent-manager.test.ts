@@ -5,7 +5,7 @@ import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { AgentManager } from "../src/agent-manager.js";
 import { registerAgents } from "../src/agent-types.js";
-import { createActivityTracker } from "../src/index.js";
+import { createActivityTracker } from "../src/entry/activity.js";
 import type { AgentRecord } from "../src/types.js";
 
 vi.mock("../src/agent-runner.js", async () => {
@@ -1604,6 +1604,27 @@ describe("AgentManager — SpawnOptions.cwd passthrough (#96)", () => {
     })).toThrow(/must be an absolute path/);
     expect(manager.listAgents()).toEqual([]);
   });
+
+  it("re-validates a queued spawn's cwd when it leaves the queue", async () => {
+    const dir = mkdtempSync(join(tmpdir(), "pi-queued-cwd-"));
+    let resolveRun!: (v: unknown) => void;
+    vi.mocked(runAgent).mockClear();
+    vi.mocked(runAgent).mockImplementationOnce(() => new Promise(res => { resolveRun = res; }));
+    resolvedRun();
+    manager = new AgentManager();
+    manager.setMaxConcurrentForeground(1);
+    const blocker = manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "blocker", { description: "blocker" });
+    const queued = manager.spawnAndWait(mockPi, mockCtx, "general-purpose", "test", {
+      description: "test",
+      cwd: dir,
+    });
+    expect(manager.listAgents().find(r => r.description === "test")?.status).toBe("queued");
+
+    rmSync(dir, { recursive: true, force: true });
+    resolveRun({ responseText: "done", session: mockSession(), aborted: false, steered: false });
+    await blocker;
+    await expect(queued).rejects.toThrow(/does not exist/);
+  });
 });
 
 describe("AgentManager — abort() state machine", () => {
@@ -2162,8 +2183,8 @@ describe("AgentManager — pool slot accounting on settle", () => {
 
     const resumed = await manager.resume(id, undefined, undefined, { isBackground: true });
     expect(resumed?.chargedPool).toBe("background");
-    expect((manager as any).runningBackground).toBe(1);
-    expect((manager as any).runningForeground).toBe(0);
+    expect((manager as any).pool.runningBackground).toBe(1);
+    expect((manager as any).pool.runningForeground).toBe(0);
 
     // Observable side of the claim: the queued sibling waits on the BACKGROUND
     // pool and starts when the resumed run is parked and hands its slot back.
@@ -2594,11 +2615,11 @@ describe("AgentManager — waitForAll", () => {
 });
 
 describe("AgentManager — dispose prunes worktree repos", () => {
-  it("prunes the process cwd and every repo a worktree was created from", async () => {
+  it("prunes only the repos a worktree was created from, deduped, without a cwd fallback", async () => {
     // Pruning needs pi (the git call is async now), so it is handed in at
     // dispose. A manager disposed without one just skips it.
     const { createWorktree, pruneWorktrees } = await import("../src/worktree.js");
-    vi.mocked(createWorktree).mockResolvedValueOnce({
+    vi.mocked(createWorktree).mockResolvedValue({
       path: "/wt/copy", branch: "b", baseSha: "abc", workPath: "/wt/copy",
     });
     vi.mocked(pruneWorktrees).mockClear().mockResolvedValue(undefined);
@@ -2608,16 +2629,75 @@ describe("AgentManager — dispose prunes worktree repos", () => {
     const id = manager.spawn(mockPi, mockCtx, "X", "p", {
       description: "p", cwd: "/", isolation: "worktree",
     });
+    const second = manager.spawn(mockPi, mockCtx, "X", "p2", {
+      description: "p2", cwd: "/", isolation: "worktree",
+    });
     await manager.awaitStartup(id);
+    await manager.awaitStartup(second);
     await manager.getRecord(id)!.promise;
+    await manager.getRecord(second)!.promise;
 
-    manager.dispose();
+    await manager.dispose();
     expect(pruneWorktrees).not.toHaveBeenCalled();
 
-    manager.dispose(mockPi);
-    expect(pruneWorktrees).toHaveBeenCalledWith(mockPi, process.cwd());
-    // The caller-supplied cwd's repo too — that is where its worktree lived.
+    await manager.dispose(mockPi);
+    // The recorded repo is pruned once (two worktrees, one repo), and nothing
+    // is pruned just because it happens to be the process cwd.
+    expect(pruneWorktrees).toHaveBeenCalledTimes(1);
     expect(pruneWorktrees).toHaveBeenCalledWith(mockPi, "/");
+    expect(pruneWorktrees).not.toHaveBeenCalledWith(mockPi, process.cwd());
+  });
+
+  it("awaits a still-running run's cleanup before resolving", async () => {
+    const { createWorktree, cleanupWorktree, pruneWorktrees } = await import("../src/worktree.js");
+    vi.mocked(pruneWorktrees).mockClear().mockResolvedValue(undefined);
+    vi.mocked(createWorktree).mockResolvedValueOnce({
+      path: "/wt/late", branch: "b", baseSha: "abc", workPath: "/wt/late",
+    });
+    let releaseRun!: (value: any) => void;
+    let releaseCleanup: (() => void) | undefined;
+    vi.mocked(runAgent).mockImplementationOnce(() => new Promise(resolve => { releaseRun = resolve; }) as any);
+    vi.mocked(cleanupWorktree).mockImplementationOnce(() => new Promise(resolve => {
+      releaseCleanup = () => resolve({ hasChanges: false });
+    }));
+
+    const manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "X", "p", {
+      description: "p", isolation: "worktree", isBackground: true,
+    });
+    await manager.awaitStartup(id);
+
+    let disposed = false;
+    const disposing = manager.dispose({} as any).then(() => { disposed = true; });
+    await Promise.resolve();
+    expect(disposed).toBe(false);
+
+    releaseRun({ responseText: "done", session: mockSession(), aborted: false, steered: false });
+    for (let i = 0; i < 5 && !releaseCleanup; i++) await Promise.resolve();
+    expect(releaseCleanup).toBeDefined();
+    await new Promise(resolve => setTimeout(resolve, 0));
+    expect(disposed).toBe(false);
+
+    releaseCleanup!();
+    await disposing;
+    expect(disposed).toBe(true);
+  });
+
+  it("does not wait for a run without a worktree: it settles on its own after the abort", async () => {
+    // Only worktree cleanup has to land before the process exits. A plain run
+    // was aborted by the shutdown handler and its settle record is covered by
+    // the checkpoint entry, so holding the exit for it — three seconds at the
+    // bound — bought nothing and delayed every exit (and every test with a
+    // never-settling fake run).
+    vi.mocked(runAgent).mockImplementationOnce(() => new Promise(() => {}) as any);
+    const manager = new AgentManager();
+    manager.spawn(mockPi, mockCtx, "X", "p", { description: "p", isBackground: true });
+
+    const outcome = await Promise.race([
+      manager.dispose().then(() => "disposed" as const),
+      new Promise(resolve => setTimeout(() => resolve("still waiting" as const), 500)),
+    ]);
+    expect(outcome).toBe("disposed");
   });
 });
 
@@ -3407,7 +3487,7 @@ describe("AgentManager — abort during worktree setup", () => {
     expect(onComplete).toHaveBeenLastCalledWith(record);
     expect(record.status).toBe("stopped");
     expect(record.blocking).toBe(false);
-    expect((manager as any).runningBackground).toBe(0);
+    expect((manager as any).pool.runningBackground).toBe(0);
     expect(removeSpy).toHaveBeenCalledTimes(1);
   });
 
@@ -3472,6 +3552,31 @@ describe("AgentManager — abort during worktree setup", () => {
 });
 
 describe("AgentManager — settling a stopped run", () => {
+  it("reports a run in worktree setup as settling until startup completes", async () => {
+    const { createWorktree } = await import("../src/worktree.js");
+    let releaseCopy!: () => void;
+    vi.mocked(createWorktree).mockImplementationOnce(
+      () => new Promise(resolve => { releaseCopy = () => resolve(undefined); }),
+    );
+    const manager = new AgentManager();
+    const id = manager.spawn(mockPi, mockCtx, "general-purpose", "go", {
+      description: "d", isBackground: true, isolation: "worktree",
+    });
+    expect(manager.isSettling(id)).toBe(true);
+
+    let settled = false;
+    const waiting = manager.waitForSettled(id, 1_000).then((value) => { settled = true; return value; });
+    await Promise.resolve();
+    await Promise.resolve();
+    expect(settled).toBe(false);
+    expect(manager.isSettling(id)).toBe(true);
+
+    releaseCopy();
+    await expect(waiting).resolves.toBe(true);
+    expect(manager.isSettling(id)).toBe(false);
+    await manager.dispose();
+  });
+
   it("reports a stopped run as settling until its tool call lands", async () => {
     const manager = new AgentManager();
     let release!: (value: any) => void;

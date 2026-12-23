@@ -35,7 +35,7 @@ vi.mock("../src/ui/fleet-list.js", async () => {
   return {
     FleetList: class {
       constructor(...args: unknown[]) {
-        backgroundActionFor = args[4] as BackgroundActionFor;
+        backgroundActionFor = args[3] as BackgroundActionFor;
         fleet = this as any;
       }
       setUICtx = vi.fn();
@@ -62,8 +62,9 @@ vi.mock("../src/ui/fleet-list.js", async () => {
         return uiOverride.custom(
           (tui: any, theme: any, _keys: unknown, done: () => void) =>
             new ConversationViewer(
-              tui, record.session, record, undefined, theme, done,
-              undefined, undefined, undefined, false, "auto",
+              tui, record.session, record, undefined, theme,
+              { viewportRows: () => 30, onBack: () => done(undefined) },
+              undefined, undefined,
               backgroundActionFor?.(record, (m: string) => uiOverride.notify(m, "info")),
             ),
         );

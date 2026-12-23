@@ -33,8 +33,8 @@ import type { AgentConfig } from "./types.js";
 
 export type AgentFileLocation = "project" | "workspace" | "personal";
 
-export const projectAgentsDir = (cwd: string = process.cwd()) => join(cwd, ".pi", "agents");
-export const workspaceAgentsDir = (cwd: string = process.cwd()) => join(cwd, ".agents", "agents");
+export const projectAgentsDir = (cwd: string) => join(cwd, ".pi", "agents");
+export const workspaceAgentsDir = (cwd: string) => join(cwd, ".agents", "agents");
 export const personalAgentsDir = () => join(getAgentDir(), "agents");
 
 /**
@@ -42,10 +42,13 @@ export const personalAgentsDir = () => join(getAgentDir(), "agents");
  * (project, workspace, then global). Mirrors the load-side precedence in
  * src/custom-agents.ts — if the two drift, `/agents` edits a file the loader
  * isn't reading.
+ *
+ * `cwd` is the session's, never `process.cwd()`: pi does not chdir to a resumed
+ * session's directory, so the launch directory is the wrong place to probe.
  */
 export function findAgentFile(
   name: string,
-  cwd: string = process.cwd(),
+  cwd: string,
 ): { path: string; location: AgentFileLocation } | undefined {
   const projectPath = join(projectAgentsDir(cwd), `${name}.md`);
   if (existsSync(projectPath)) return { path: projectPath, location: "project" };
@@ -81,7 +84,7 @@ export function findAgentFile(
 export function locateAgentFile(
   name: string,
   sourcePath: string | undefined,
-  cwd: string = process.cwd(),
+  cwd: string,
   source?: AgentConfig["source"],
 ): { path: string; location: AgentFileLocation } | undefined {
   if (source !== "package" && sourcePath && existsSync(sourcePath)) {
@@ -123,10 +126,9 @@ const FENCE = /^---[ \t]*$/;
  * usable block.
  */
 function splitFrontmatter(content: string):
-  | { lines: string[]; openIdx: number; closeIdx: number; eol: string }
+  | { lines: string[]; closeIdx: number; eol: string }
   | undefined {
   const lines = content.split(/(?<=\n)/);
-  if (lines.length === 0) return undefined;
   // The BOM stays where it is — it belongs to the file, not the block — so the
   // fence test looks past it and every index below is unaffected.
   const bom = content.startsWith("\uFEFF");
@@ -134,7 +136,7 @@ function splitFrontmatter(content: string):
   if (!FENCE.test(first)) return undefined;
   const closeIdx = lines.findIndex((l, i) => i > 0 && FENCE.test(l.replace(/\r?\n$/, "")));
   if (closeIdx === -1) return undefined;
-  return { lines, openIdx: 0, closeIdx, eol: lines[0].endsWith("\r\n") ? "\r\n" : "\n" };
+  return { lines, closeIdx, eol: lines[0].endsWith("\r\n") ? "\r\n" : "\n" };
 }
 
 /**
@@ -266,7 +268,8 @@ export function serializeAgentFile(cfg: AgentConfig): string {
   fmFields.push(`tools: ${formatToolsField(cfg.builtinToolNames, cfg.extSelectors, cfg.mcpToolPatterns)}`);
   if (cfg.model) fmFields.push(`model: ${cfg.model}`);
   if (cfg.thinking) fmFields.push(`thinking: ${cfg.thinking}`);
-  if (cfg.maxTurns) fmFields.push(`max_turns: ${cfg.maxTurns}`);
+  // `0` is a value, not a blank: the loader reads `max_turns: 0` as unlimited.
+  if (cfg.maxTurns !== undefined) fmFields.push(`max_turns: ${cfg.maxTurns}`);
   if (cfg.allowedSubagents !== undefined) {
     fmFields.push(`allowed_subagents: ${cfg.allowedSubagents === "all" ? "all" : cfg.allowedSubagents.join(", ")}`);
   }
@@ -279,14 +282,20 @@ export function serializeAgentFile(cfg: AgentConfig): string {
   if (cfg.skills === false) fmFields.push("skills: false");
   else if (Array.isArray(cfg.skills)) fmFields.push(`skills: ${cfg.skills.join(", ")}`);
   if (cfg.disallowedTools?.length) fmFields.push(`disallowed_tools: ${cfg.disallowedTools.join(", ")}`);
-  if (cfg.inheritContext) fmFields.push("inherit_context: true");
+  // The three flags below are written for BOTH values, like run_in_background
+  // below: the loader keeps an explicit `false`/`true`, and the invocation
+  // config treats an agent-level `false` as a veto over the caller's parameter
+  // and an agent-level `output_transcript: true` as overriding the project
+  // default. Dropping the inverse would hand the ejected copy to the caller's
+  // or the setting's choice on the next load. Reachable through package agents.
+  if (cfg.inheritContext !== undefined) fmFields.push(`inherit_context: ${cfg.inheritContext}`);
   // Both cases, not just `true`: with `backgroundByDefault` on, omitting the
   // field means background, so `false` is the only way to pin an agent file to
   // foreground and is no longer interchangeable with absence. Reachable since
   // package agents became ejectable — a built-in default omits the field.
   if (cfg.runInBackground !== undefined) fmFields.push(`run_in_background: ${cfg.runInBackground}`);
-  if (cfg.outputTranscript === false) fmFields.push("output_transcript: false");
-  if (cfg.isolated) fmFields.push("isolated: true");
+  if (cfg.outputTranscript !== undefined) fmFields.push(`output_transcript: ${cfg.outputTranscript}`);
+  if (cfg.isolated !== undefined) fmFields.push(`isolated: ${cfg.isolated}`);
   if (cfg.memory) fmFields.push(`memory: ${cfg.memory}`);
   if (cfg.isolation) fmFields.push(`isolation: ${cfg.isolation}`);
   // Also only reachable through a package agent: no built-in default sets

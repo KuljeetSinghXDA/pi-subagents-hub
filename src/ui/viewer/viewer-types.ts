@@ -6,20 +6,12 @@ import { readFile, realpath } from "node:fs/promises";
 import { dirname, join, resolve } from "node:path";
 import { pathToFileURL } from "node:url";
 import { getMarkdownTheme } from "@earendil-works/pi-coding-agent";
-import type {
-  MarkdownTheme,
-  OverlayOptions,
-  TUI,
-} from "@earendil-works/pi-tui";
-import type { UIStyle, ViewerStyle } from "../../types.js";
+import type { MarkdownTheme } from "@earendil-works/pi-tui";
+import type { ViewerStyle } from "../../types.js";
 import type { Theme } from "../agent-widget.js";
 
-export const MIN_VIEWPORT = 3;
 /** Rows the composer spends: its input row and its `Enter send · Esc cancel` hint. */
 export const COMPOSER_ROWS = 2;
-/** Height ceiling shared by the overlay's `maxHeight` and the viewer's internal viewport cap. */
-export const VIEWPORT_HEIGHT_PCT = 70;
-export const SCROLLBAR_WIDTH = 1;
 
 /** The `b` affordance: whether this run can be handed to the background now, and the handoff. */
 export interface ViewerBackgroundAction {
@@ -28,73 +20,20 @@ export interface ViewerBackgroundAction {
 }
 
 /**
- * Optional behavior overrides for a viewer embedded in a larger surface (the
- * agent hub). All fields optional; a standalone viewer (the windowed overlay)
- * constructs with none of them and behaves exactly as before.
+ * What the host surface (the agent hub's transcript pages) supplies to the
+ * embedded viewer. The viewer draws content rows only — the host owns the
+ * window frame, the identity block and the footer band, drives the viewer's
+ * height, and intercepts keys the viewer itself does not handle.
  */
-export interface ConversationViewerOptions {
+export interface EmbeddedViewerHost {
   /**
-   * Height ceiling as a percentage of the terminal, shared by the overlay's
-   * `maxHeight` and the internal viewport cap. A function is re-read on every
-   * render, so a host that resizes itself (the hub's popup ↔ full-screen
-   * toggle) can change the viewer's viewport live. Defaults to
-   * `VIEWPORT_HEIGHT_PCT`.
+   * Content rows the host has left for this viewer. A function is re-read on
+   * every render, so a viewport that changes with the host's layout (the hub's
+   * stacked panes, its popup ↔ full-screen toggle) drags the viewer along.
    */
-  maxHeightPct?: number | (() => number);
-  /**
-   * Content rows the host has left for this viewer. An embedded host knows
-   * this exactly — its frame's own arithmetic produced it — so it replaces the
-   * `maxHeightPct` ceiling instead of stacking with it. A function is re-read
-   * on every render, so a resizing host drags the viewport along.
-   */
-  viewportRows?: number | (() => number);
-  /**
-   * The viewer's own header block — the header line, the `↳` line and the rule
-   * under them. `false` suppresses all three for a host that composes identity
-   * in its own frame (which then owns the rule too); a prebuilt block replaces
-   * the two text rows. Defaults to the viewer's own block.
-   */
-  identity?: readonly string[] | false;
-  /**
-   * The viewer's own footer row and the rule above it. `false` for a host that
-   * draws its own footer band; the composer still renders its own rows, so
-   * steering stays possible. Defaults to drawn (the standalone overlay keeps
-   * its clickable footer).
-   */
-  footer?: boolean;
-  /**
-   * When set, Esc/Ctrl+C/Q return to the parent surface by calling this instead
-   * of resolving `done` (which would close the whole overlay). The quit keys
-   * become "back" keys; the parent decides how to actually close.
-   */
-  onBack?: () => void;
-  /** Footer text for the back key when `onBack` is set. A function is re-read
-   *  on every render. Defaults to `"Esc back"`. */
-  backHint?: string | (() => string);
-  /**
-   * Footer text for the scroll keys, when the host repurposes the viewer's
-   * defaults. A function is re-read on every render. Defaults to
-   * `"↑↓ scroll · PgUp/PgDn or Shift+↑↓"` — accurate only while ↑/↓ really
-   * scroll, so a host that intercepts them (the hub's agent list) supplies its
-   * own.
-   */
-  scrollHint?: string | (() => string);
-  /**
-   * Render without the `╭─╮` frame and side borders — content rows only,
-   * padded to the full render width. For a host that embeds the viewer inside
-   * its own overall frame (the hub window, whose border spans the roster
-   * master too). A function is re-read on every render, so the host
-   * can fall back to the framed box when it drops the side pane on narrow
-   * terminals. Defaults to framed.
-   */
-  frameless?: boolean | (() => boolean);
-  /**
-   * UI chrome style:
-   * - "pi": edge-to-edge horizontal borders (DynamicBorder), no outer │ rails.
-   * - "claude": Claude Code rounded boxes (╭─╮ / │ │ / ╰─╯).
-   * Defaults to "pi".
-   */
-  uiStyle?: UIStyle | (() => UIStyle);
+  viewportRows: number | (() => number);
+  /** Esc/Ctrl+C/Q return to the parent surface instead of closing the viewer. */
+  onBack: () => void;
   /**
    * Transcript rendering (the `viewerStyle` setting):
    * - "chat": pi's main-screen message components — the same tree the main
@@ -111,13 +50,6 @@ export interface ConversationViewerOptions {
    * how the hub binds `f` without forking the viewer's key map.
    */
   onUnhandledKey?: (data: string) => boolean;
-}
-
-/** Follow the active renderer, not a setting that may require a restart. */
-export function getConversationOverlayOptions(tui: Pick<TUI, "mode">): OverlayOptions {
-  return tui.mode === "fullscreen"
-    ? { anchor: "top-left", width: "100%", maxHeight: "100%", margin: 0 }
-    : { anchor: "center", width: "90%", maxHeight: `${VIEWPORT_HEIGHT_PCT}%` };
 }
 
 /**
