@@ -25,7 +25,8 @@ import { visibleWidth } from "@earendil-works/pi-tui";
 import type { WorkflowMeta } from "../workflow/meta.js";
 import {
   displayState,
-  formatDuration,
+  formatElapsed,
+  formatElapsedCompact,
   type PhaseGroup,
   type WorkflowAgentEntry,
   type WorkflowDisplayState,
@@ -144,7 +145,7 @@ export function subStatusAnnotations(
     entry.queuedAt != null &&
     entry.startedAt == null
   ) {
-    parts.push(`waiting ${formatDuration(Math.max(0, now - entry.queuedAt))}`);
+    parts.push(`waiting ${formatElapsed(Math.max(0, now - entry.queuedAt))}`);
   }
   return parts;
 }
@@ -333,11 +334,11 @@ export function agentRow(options: {
   const live = options.live;
   const parts: string[] = [];
   if (live?.turns !== undefined && live.turns > 0) parts.push(`turn ${live.turns}`);
-  if (entry.durationMs) parts.push(formatDuration(entry.durationMs));
+  if (entry.durationMs) parts.push(formatElapsedCompact(entry.durationMs));
   else if (live && entry.startedAt != null && options.now > entry.startedAt) {
     // A running agent's clock is still going: settled rows carry durationMs,
     // live ones derive it from their start.
-    parts.push(formatDuration(options.now - entry.startedAt));
+    parts.push(formatElapsedCompact(options.now - entry.startedAt));
   }
   const tail: WorkflowCardLine = parts.length > 0 ? [{ text: `${parts.join(" · ")} `, color: "dim" }] : [];
   const headRow = tail.length > 0 ? rightAlign(head, tail, width) : clampLine(head, width);

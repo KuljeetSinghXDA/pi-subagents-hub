@@ -263,6 +263,32 @@ describe("AgentManager — nested runtime propagation", () => {
     );
   });
 
+  it("hands every spawn, nested included, the main session's latest context files", async () => {
+    resolvedRun();
+    manager = new AgentManager();
+    const files = [{ path: "/p/AGENTS.md", content: "RULE" }];
+
+    const before = manager.spawn(mockPi, mockCtx, "scout", "before", { description: "before", isBackground: true });
+    await manager.getRecord(before)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toBeUndefined();
+
+    manager.setMainContextFiles(files);
+    const top = manager.spawn(mockPi, mockCtx, "scout", "top", { description: "top", isBackground: true });
+    await manager.getRecord(top)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toEqual(files);
+
+    const child = manager.spawn(mockPi, mockCtx, "scout", "child", {
+      description: "child", isBackground: true, parentAgentId: top, depth: 2,
+    });
+    await manager.getRecord(child)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toEqual(files);
+
+    manager.setMainContextFiles([]);
+    const after = manager.spawn(mockPi, mockCtx, "scout", "after", { description: "after", isBackground: true });
+    await manager.getRecord(after)!.promise;
+    expect(vi.mocked(runAgent).mock.lastCall?.[3].contextFiles).toEqual([]);
+  });
+
   it("tells the runner which spawns are nested, so only top-level ones persist", async () => {
     // `rememberAgents` exists so `@handle` can reopen a conversation. A nested
     // child never gets a handle, so persisting it writes a session file nothing
@@ -2158,6 +2184,39 @@ describe("AgentManager — pool slot accounting on settle", () => {
     await manager.getRecord(siblingId)?.promise;
     releaseResume({ text: "resumed" });
     await manager.getRecord(id)?.promise;
+  });
+});
+
+// #493 reported running background agents terminated the moment a sibling
+// finished. A finishing agent stops only the nested children it owns; its
+// top-level siblings own nothing in common with it and must keep running.
+describe("AgentManager — a background agent finishing leaves its siblings running (#493)", () => {
+  let manager: AgentManager;
+
+  afterEach(() => manager?.dispose());
+
+  it("siblings stay running and their runs are not aborted", async () => {
+    const resolvers = new Map<string, () => void>();
+    const signals = new Map<string, AbortSignal>();
+    vi.mocked(runAgent).mockImplementation((_ctx: any, _type: any, prompt: any, options: any) =>
+      new Promise<any>(resolve => {
+        signals.set(prompt, options.signal);
+        resolvers.set(prompt, () => resolve({ responseText: "done", session: mockSession(), aborted: false, steered: false }));
+      }),
+    );
+    manager = new AgentManager();
+
+    const firstId = manager.spawn(mockPi, mockCtx, "general-purpose", "first", { description: "first", isBackground: true });
+    const ids = ["second", "third"].map(p =>
+      manager.spawn(mockPi, mockCtx, "general-purpose", p, { description: p, isBackground: true }));
+
+    resolvers.get("first")!();
+    await manager.getRecord(firstId)?.promise;
+
+    expect(manager.getRecord(firstId)?.status).toBe("completed");
+    for (const id of ids) expect(manager.getRecord(id)?.status).toBe("running");
+    expect(signals.get("second")?.aborted).toBe(false);
+    expect(signals.get("third")?.aborted).toBe(false);
   });
 });
 

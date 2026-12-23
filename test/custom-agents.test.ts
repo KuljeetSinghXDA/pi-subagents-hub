@@ -5,25 +5,31 @@ import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 import { serializeAgentFile } from "../src/agent-file-toggle.js";
 import { BUILTIN_TOOL_NAMES } from "../src/agent-types.js";
 import { loadCustomAgents } from "../src/custom-agents.js";
+import { DEFAULT_AGENTS } from "../src/default-agents.js";
 import { MAX_PACKAGE_RESOURCE_BYTES } from "../src/package-resources.js";
 import type { AgentConfig } from "../src/types.js";
 
 describe("loadCustomAgents", () => {
   let tmpDir: string;
   let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
   let originalAgentDir: string | undefined;
 
   beforeEach(() => {
     tmpDir = mkdtempSync(join(tmpdir(), "pi-test-"));
     originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
+    process.env.USERPROFILE = tmpDir; // what os.homedir() reads on Windows
     delete process.env.PI_CODING_AGENT_DIR;
   });
 
   afterEach(() => {
     if (originalHome == null) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalUserProfile == null) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });
@@ -840,6 +846,25 @@ Bad memory.`);
     expect(result.get("bad-mem")!.memory).toBeUndefined();
   });
 
+  it("reads no_context_files and Claude Code's omitClaudeMd spelling", () => {
+    writeAgent("snake", `---
+no_context_files: true
+---
+Prompt.`);
+    writeAgent("camel", `---
+omitClaudeMd: true
+---
+Prompt.`);
+    writeAgent("unset", `---
+description: x
+---
+Prompt.`);
+    const agents = loadCustomAgents(tmpDir);
+    expect(agents.get("snake")!.noContextFiles).toBe(true);
+    expect(agents.get("camel")!.noContextFiles).toBe(true);
+    expect(agents.get("unset")!.noContextFiles).toBeUndefined();
+  });
+
   it("parses isolation: worktree", () => {
     writeAgent("isolated-wt", `---
 description: Worktree agent
@@ -1209,6 +1234,7 @@ Prompt.`);
         runInBackground: true,
         outputTranscript: false,
         isolated: true,
+        noContextFiles: true,
         memory: "project",
         isolation: "worktree",
       });
@@ -1223,8 +1249,13 @@ Prompt.`);
       expect(loaded.runInBackground).toBe(true);
       expect(loaded.outputTranscript).toBe(false);
       expect(loaded.isolated).toBe(true);
+      expect(loaded.noContextFiles).toBe(true);
       expect(loaded.memory).toBe("project");
       expect(loaded.isolation).toBe("worktree");
+    });
+
+    it.each(["Explore", "Plan"])("an ejected %s keeps running without the context files", (type) => {
+      expect(roundTrip(DEFAULT_AGENTS.get(type)!).noContextFiles).toBe(true);
     });
 
     // The writer used to emit `run_in_background` only when truthy, so an
@@ -1307,6 +1338,7 @@ describe("package-provided agents", () => {
   let tmpDir: string;
   let pkgDir: string;
   let originalHome: string | undefined;
+  let originalUserProfile: string | undefined;
   let originalAgentDir: string | undefined;
 
   beforeEach(() => {
@@ -1314,14 +1346,18 @@ describe("package-provided agents", () => {
     pkgDir = join(tmpDir, "package", "agents");
     mkdirSync(pkgDir, { recursive: true });
     originalHome = process.env.HOME;
+    originalUserProfile = process.env.USERPROFILE;
     originalAgentDir = process.env.PI_CODING_AGENT_DIR;
     process.env.HOME = tmpDir;
+    process.env.USERPROFILE = tmpDir; // what os.homedir() reads on Windows
     delete process.env.PI_CODING_AGENT_DIR;
   });
 
   afterEach(() => {
     if (originalHome == null) delete process.env.HOME;
     else process.env.HOME = originalHome;
+    if (originalUserProfile == null) delete process.env.USERPROFILE;
+    else process.env.USERPROFILE = originalUserProfile;
     if (originalAgentDir == null) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = originalAgentDir;
     rmSync(tmpDir, { recursive: true, force: true });

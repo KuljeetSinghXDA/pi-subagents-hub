@@ -5,12 +5,12 @@
 import { renderAgentRecordName } from "../../agent-color.js";
 import type { AgentRecord, UIStyle, ViewerStyle } from "../../types.js";
 import { getLifetimeCost, getLifetimeTotal, getSessionContextPercent } from "../../usage.js";
+import { formatElapsed } from "../../workflow/progress.js";
 import type { AgentActivity, Theme } from "../agent-widget.js";
 import {
   buildInvocationTags,
   fgPreservingNestedStyles,
   formatCost,
-  formatDuration,
   formatSessionTokens,
   getPromptModeLabel,
 } from "../agent-widget.js";
@@ -63,7 +63,10 @@ export function buildOwnIdentityLines(
       : record.status === "error"
         ? th.fg("error", "✗")
         : th.fg("dim", "○");
-  const headerParts: string[] = [formatDuration(record.startedAt, record.completedAt)];
+  const elapsed = formatElapsed((record.completedAt ?? Date.now()) - record.startedAt);
+  // The header shows status only as an icon, so a live clock says so in words.
+  const duration = record.completedAt ? elapsed : `${elapsed} (running)`;
+  const headerParts: string[] = [duration];
   const toolUses = activity?.toolUses ?? record.toolUses;
   if (toolUses > 0) headerParts.unshift(`${toolUses} tool${toolUses === 1 ? "" : "s"}`);
   const tokens = getLifetimeTotal(record.lifetimeUsage);

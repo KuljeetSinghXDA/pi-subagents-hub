@@ -2,7 +2,7 @@
  * runner-session.ts — session setup, tool binding, and execution loop for runAgent.
  */
 
-import { resolve } from "node:path";
+import { dirname, join, resolve } from "node:path";
 import { BACKGROUND_CONTEXT, withAbortSignal } from "@earendil-works/chord/context";
 import type { AgentMessage } from "@earendil-works/pi-agent-core";
 import { type AssistantMessageEventStream, type Message, type Model } from "@earendil-works/pi-ai";
@@ -28,7 +28,9 @@ import {
   defineExtension,
   type EntryId,
   type EntryRecord,
+  GenerationTask,
   Harness,
+  hook,
   MemoryStorage,
   type Registry,
   type Submission,
@@ -60,10 +62,13 @@ import {
 } from "./extension-scope.js";
 import {
   collectResponseText,
+  dispatchSessionAbort,
+  finalAssistant,
   finalTurnError,
   getLastAssistantText,
   observeRun,
   resolveConfiguredSessionDir,
+  setSessionAbortHandler,
 } from "./runner-helpers.js";
 import {
   createRunnerResourceLoader,
@@ -73,6 +78,7 @@ import {
 } from "./runner-prompt.js";
 import {
   getRememberAgents,
+  getSessionLayout,
   resolveDefaultModel,
   resolveEffectiveMaxTurns,
 } from "./runner-settings.js";
@@ -83,6 +89,13 @@ import {
 } from "./runner-tools.js";
 import type { RunOptions, RunResult } from "./runner-types.js";
 import { subagentImages } from "./subagent-images.js";
+
+/** The extension-runner request-hook surface the durable generation hooks call. */
+interface ExtensionRequestHooks {
+  hasHandlers?: (event: string) => boolean;
+  emitContext?: (messages: readonly unknown[]) => Promise<readonly unknown[]>;
+  emitBeforeProviderRequest?: (payload: unknown) => Promise<unknown>;
+}
 
 interface CreateSessionParams {
   ctx: ExtensionContext;
@@ -129,6 +142,7 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
   toolsFilter?: { remove: readonly ToolRegistration[] };
   model: Model<any> | undefined;
   thinkingLevel: EffectiveThinkingLevel | undefined;
+  abortedDuringSetup: () => boolean;
 }> {
   const {
     ctx, type, agentConfig, effectiveCwd, agentDir, loader, sessionSettingsManager,
@@ -141,10 +155,20 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
   const defaultSessionDir = process.env.PI_CODING_AGENT_SESSION_DIR ?? sessionSettingsManager.getSessionDir?.();
   const persistSession = agentConfig?.persistSession ?? (options.nested ? false : getRememberAgents());
   const parentSessionFile = ctx.sessionManager?.getSessionFile?.();
+  // `per-parent`: a folder named after the spawning session, beside its file.
+  // The id comes from the spawning context's session manager — never a
+  // record's `rootSessionId`, which is output-filing metadata for nested
+  // children. A parent with no file (`--no-session`, a bare ctx) has nowhere to
+  // nest it, so its children stay where pi would put them, as with `flat`.
+  const parentSessionId = ctx.sessionManager?.getSessionId?.();
+  const childSessionDir = configuredSessionDir
+    ?? (getSessionLayout() === "per-parent" && parentSessionFile && parentSessionId
+      ? join(dirname(parentSessionFile), parentSessionId)
+      : defaultSessionDir);
   const sessionManager = options.resumeSessionFile
-    ? reopenSession(options.resumeSessionFile, parentSessionFile, configuredSessionDir ?? defaultSessionDir)
+    ? reopenSession(options.resumeSessionFile, parentSessionFile, childSessionDir)
     : persistSession
-      ? SessionManager.create(effectiveCwd, configuredSessionDir ?? defaultSessionDir, {
+      ? SessionManager.create(effectiveCwd, childSessionDir, {
           parentSession: parentSessionFile,
         })
       : SessionManager.inMemory(effectiveCwd);
@@ -198,6 +222,18 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
     options.agentId ? `${baseSessionName}#${options.agentId.slice(0, 8)}` : baseSessionName,
   );
 
+  // A child extension's `ctx.abort()` reads the handler installed for this
+  // session. During setup it records the abort so runAgent fails the run before
+  // the first prompt; executeDurableAgentPrompt replaces it for the run itself.
+  let abortedDuringSetup = false;
+  setSessionAbortHandler(session, () => { abortedDuringSetup = true; });
+  const extensionRunnerOf = (): ExtensionRequestHooks | undefined =>
+    (session as unknown as { _extensionRunner?: ExtensionRequestHooks })._extensionRunner;
+
+  // Synchronously, on this call stack: a permission extension registers the child
+  // here, and must have done so before its own instance loads inside bindExtensions (#332).
+  options.onBeforeBind?.(session);
+
   let requiredBindingError: Error | undefined;
   await session.bindExtensions({
     onError: (err: any) => {
@@ -209,6 +245,7 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
         requiredBindingError = new Error(`Required subagent extension failed to bind: ${err.extensionPath}`);
       }
     },
+    abortHandler: () => dispatchSessionAbort(session),
   });
   if (requiredBindingError) throw requiredBindingError;
 
@@ -236,6 +273,27 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
 
   // Durable Registry setup
   const registry = createRegistry();
+  // Emit pi's request-time extension events from the durable generation task,
+  // which replaces pi's native agent loop. Reading the runner lazily matters:
+  // bindExtensions creates it above, after this extension is installed.
+  registry.install(defineExtension({
+    name: "pi-extension-hooks",
+    hooks: [hook(GenerationTask, {
+      beforeRequest: async ({ messages }) => {
+        const runner = extensionRunnerOf();
+        if (!runner?.emitContext) return undefined;
+        if (!(runner.hasHandlers?.("context") || runner.hasHandlers?.("context_with_system"))) return undefined;
+        const replaced = await runner.emitContext(messages);
+        return replaced === messages ? undefined : { messages: replaced as unknown as typeof messages };
+      },
+      beforeProviderRequest: async ({ payload }) => {
+        const runner = extensionRunnerOf();
+        if (!runner?.emitBeforeProviderRequest || !runner.hasHandlers?.("before_provider_request")) return undefined;
+        const replaced = await runner.emitBeforeProviderRequest(payload);
+        return replaced === payload ? undefined : { payload: replaced };
+      },
+    })],
+  }));
   // Shared lifecycle handlers for durable tool bridging
   const toolBridgeOptions = {
     beforeToolCall: (context: any, signal?: AbortSignal) =>
@@ -339,7 +397,14 @@ async function createDurableRegistryAndSession(params: CreateSessionParams): Pro
   }
 
   options.onSessionCreated?.(session);
-  return { session, registry, toolsFilter, model: effectiveModel, thinkingLevel: effectiveThinkingLevel };
+  return {
+    session,
+    registry,
+    toolsFilter,
+    model: effectiveModel,
+    thinkingLevel: effectiveThinkingLevel,
+    abortedDuringSetup: () => abortedDuringSetup,
+  };
 }
 
 /** One committed message of a drain, with the entry and index it came from. */
@@ -491,6 +556,7 @@ async function executeDurableAgentPrompt(
     const run = observeRun(session, { ...options, maxTurns: resolveEffectiveMaxTurns(type, options.maxTurns) });
     const onAbort = () => { void session.abort(); };
     options.signal?.addEventListener("abort", onAbort, { once: true });
+    setSessionAbortHandler(session, () => { void session.abort(); });
     try {
       const result = await continueSessionBare(session, { signal: options.signal });
       return {
@@ -504,6 +570,7 @@ async function executeDurableAgentPrompt(
       collector.unsubscribe();
       run.unsubscribe();
       options.signal?.removeEventListener("abort", onAbort);
+      setSessionAbortHandler(session, undefined);
     }
   }
 
@@ -515,6 +582,7 @@ async function executeDurableAgentPrompt(
   ];
   const byProvider = new Map<string, Model<any>[]>();
   let lastStreamError: string | undefined;
+  let lastAbortReason: string | undefined;
 
   // Durable owns a temporary live state view, not Pi's native execution state.
   const agentState = { ...session.agent.state };
@@ -670,6 +738,9 @@ async function executeDurableAgentPrompt(
         agentState.streamingMessage = undefined;
       }
       if (finalMsg) {
+        if (finalMsg.role === "assistant" && finalMsg.stopReason === "aborted") {
+          lastAbortReason = finalMsg.errorMessage?.trim() || "run was aborted";
+        }
         accountAssistant(finalMsg);
         (session as any)._emit?.({ type: "message_end", message: finalMsg });
         (session as any)._emit?.({ type: "turn_end", message: finalMsg, toolResults: [] });
@@ -683,6 +754,8 @@ async function executeDurableAgentPrompt(
       accountAssistant(message);
       if (message?.stopReason === "error") {
         lastStreamError = message.errorMessage ?? "provider error with no output";
+      } else if (message?.stopReason === "aborted") {
+        lastAbortReason = message.errorMessage?.trim() || "run was aborted";
       }
     }).catch((error: unknown) => {
       lastStreamError = error instanceof Error ? error.message : String(error);
@@ -837,12 +910,20 @@ async function executeDurableAgentPrompt(
   let conversation: Conversation;
   let structuredRetried = false;
   let submissionFailure: string | undefined;
+  let extensionAborted = false;
 
   const maxTurns = resolveEffectiveMaxTurns(type, options.maxTurns);
   let abortPromise: Promise<void> | undefined;
   const abortDurable = () => {
     abortPromise ??= conversation?.abort(BACKGROUND_CONTEXT).catch(() => {});
   };
+  // `ctx.abort()` from a child extension stops this run. It is tracked apart
+  // from options.signal/run.aborted: an extension abort ends as an error (#494),
+  // not as a parent stop or a turn-limit abort.
+  setSessionAbortHandler(session, () => {
+    extensionAborted = true;
+    void abortDurable();
+  });
   const run = observeRun(session, {
     ...options,
     maxTurns,
@@ -974,6 +1055,7 @@ async function executeDurableAgentPrompt(
         ...(toolsFilter ? { tools: toolsFilter } : {}),
       },
     });
+    if (extensionAborted) throw new Error("run was aborted");
 
     // Seed actual normalized transcript entries, retaining roles, tool arguments and images.
     // Seeded entries are never replayed into Pi's already persisted transcript.
@@ -996,6 +1078,7 @@ async function executeDurableAgentPrompt(
 
     let trimmed = "";
     {
+      if (extensionAborted) throw new Error("run was aborted");
       let effectivePrompt = prompt;
       if (options.inheritContext && !options.resumeSessionFile) {
         const parentContext = buildParentContext(ctx);
@@ -1022,6 +1105,7 @@ async function executeDurableAgentPrompt(
             admitted === admissions.length &&
             !options.signal?.aborted &&
             !run.aborted &&
+            !extensionAborted &&
             !run.steered &&
             !lastStreamError &&
             !finalTurnError(session, startIndex)
@@ -1042,7 +1126,10 @@ async function executeDurableAgentPrompt(
       if (
         toolLoadout.structuredCapture !== undefined &&
         toolLoadout.structuredCapture.json === undefined &&
-        options.signal?.aborted !== true
+        options.signal?.aborted !== true &&
+        !run.aborted &&
+        !extensionAborted &&
+        finalAssistant(session, startIndex)?.stopReason !== "aborted"
       ) {
         structuredRetried = true;
         const retrySubmission = await conversation.submit(
@@ -1090,8 +1177,9 @@ async function executeDurableAgentPrompt(
       const settlements = await Promise.all(submissions.map((item) => item.wait(baseContext)));
       const settled = [...settlements].reverse().find((item) => item.status === "unanswered");
       if (settled?.status === "unanswered" && !run.aborted && !options.signal?.aborted) {
-        submissionFailure = lastStreamError ??
-          (typeof settled.detail === "string" ? settled.detail : settled.reason);
+        submissionFailure = extensionAborted
+          ? (lastAbortReason ?? "run was aborted")
+          : lastStreamError ?? (typeof settled.detail === "string" ? settled.detail : settled.reason);
       }
     }
 
@@ -1107,7 +1195,7 @@ async function executeDurableAgentPrompt(
         : undefined;
 
     const finalError = finalTurnError(session, startIndex);
-    const failure = finalError ?? submissionFailure ?? structuredFailure;
+    const failure = finalError ?? (extensionAborted ? (lastAbortReason ?? "run was aborted") : submissionFailure) ?? structuredFailure;
 
     return {
       responseText: resolvedResponseText,
@@ -1119,6 +1207,15 @@ async function executeDurableAgentPrompt(
       ...(structuredRetried ? { structuredRetried } : {}),
     };
   } catch (error) {
+    if (extensionAborted && !options.signal?.aborted && !run.aborted) {
+      return {
+        responseText: collector.getText().trim() || getLastAssistantText(session, startIndex),
+        session,
+        aborted: false,
+        steered: run.steered,
+        failure: lastAbortReason ?? "run was aborted",
+      };
+    }
     if (!options.signal?.aborted && !run.aborted) throw error;
     return {
       responseText: collector.getText().trim() || getLastAssistantText(session, startIndex),
@@ -1138,7 +1235,7 @@ async function executeDurableAgentPrompt(
       session.agent.steer = originalSteer;
       session.agent.followUp = originalFollowUp;
       try {
-        if (options.signal?.aborted || run.aborted) abortDurable();
+        if (options.signal?.aborted || run.aborted || extensionAborted) abortDurable();
         await abortPromise;
         await Promise.all(providerResults);
       } finally {
@@ -1155,6 +1252,7 @@ async function executeDurableAgentPrompt(
           run.unsubscribe();
           collector.unsubscribe();
           options.signal?.removeEventListener("abort", abortListener);
+          setSessionAbortHandler(session, undefined);
           agentState.isStreaming = false;
           agentState.streamingMessage = undefined;
           try {
@@ -1213,31 +1311,35 @@ export async function runAgent(
   );
 
   // 4. Instantiate session, bind extensions (including MCP), and build durable registry
-  const { session, registry, toolsFilter, model: effectiveModel, thinkingLevel: effectiveThinkingLevel } =
-    await createDurableRegistryAndSession({
-      ctx,
-      type,
-      agentConfig,
-      effectiveCwd,
-      agentDir: resourceContext.agentDir,
-      loader: resourceContext.loader,
-      sessionSettingsManager: resourceContext.sessionSettingsManager,
-      model: toolLoadout.model,
-      thinkingLevel: toolLoadout.thinkingLevel,
-      sessionTools: toolLoadout.sessionTools,
-      sessionExcludeTools: toolLoadout.sessionExcludeTools,
-      customTools: [...toolLoadout.nestedTools, ...toolLoadout.askTools, ...toolLoadout.structuredTools],
-      noExtensions: resourceContext.noExtensions,
-      nestedCallGate: resourceContext.nestedCallGate,
-      toolNames,
-      disallowedSet: toolLoadout.disallowedSet,
-      extNames: resourceContext.extNames,
-      narrowing: resourceContext.narrowing,
-      mcpToolPatterns: resourceContext.mcpToolPatterns,
-      readmitToolNames: toolLoadout.readmitToolNames,
-      requiredExtensionPaths: resourceContext.requiredExtensionPaths,
-      options,
-    });
+  const created = await createDurableRegistryAndSession({
+    ctx,
+    type,
+    agentConfig,
+    effectiveCwd,
+    agentDir: resourceContext.agentDir,
+    loader: resourceContext.loader,
+    sessionSettingsManager: resourceContext.sessionSettingsManager,
+    model: toolLoadout.model,
+    thinkingLevel: toolLoadout.thinkingLevel,
+    sessionTools: toolLoadout.sessionTools,
+    sessionExcludeTools: toolLoadout.sessionExcludeTools,
+    customTools: [...toolLoadout.nestedTools, ...toolLoadout.askTools, ...toolLoadout.structuredTools],
+    noExtensions: resourceContext.noExtensions,
+    nestedCallGate: resourceContext.nestedCallGate,
+    toolNames,
+    disallowedSet: toolLoadout.disallowedSet,
+    extNames: resourceContext.extNames,
+    narrowing: resourceContext.narrowing,
+    mcpToolPatterns: resourceContext.mcpToolPatterns,
+    readmitToolNames: toolLoadout.readmitToolNames,
+    requiredExtensionPaths: resourceContext.requiredExtensionPaths,
+    options,
+  });
+  const { session, registry, toolsFilter, model: effectiveModel, thinkingLevel: effectiveThinkingLevel } = created;
+  if (created.abortedDuringSetup()) {
+    setSessionAbortHandler(session, undefined);
+    return { responseText: "", session, aborted: false, steered: false, failure: "run was aborted" };
+  }
   toolLoadout.model = effectiveModel;
   toolLoadout.thinkingLevel = effectiveThinkingLevel;
 

@@ -56,6 +56,15 @@ export async function createRunnerResourceLoader(
   );
   const mcpToolPatterns = agentConfig?.mcpToolPatterns;
   const noExtensions = extensions === false;
+  // Context files (global and project AGENTS.md/CLAUDE.md): a replace-mode agent
+  // gets the main session's (`options.contextFiles`), as a Claude Code subagent
+  // gets the CLAUDE.md files its main conversation loads, unless it sets
+  // `no_context_files` (Explore and Plan do). `isolated` limits tools only. The
+  // list is the same for a worktree, a `cwd` target and every nesting level. pi
+  // renders it as its own `project_context` section after systemPromptOverride.
+  // An append-mode agent already has the files inside the parent prompt it
+  // inherits, so it loads none. APPEND_SYSTEM.md stays suppressed for every agent.
+  const contextFiles = agentConfig?.promptMode === "replace" && agentConfig.noContextFiles !== true;
 
   const extensionsSpec = Array.isArray(extensions)
     ? parseExtensionsSpec(extensions, configCwd)
@@ -119,7 +128,10 @@ export async function createRunnerResourceLoader(
     noSkills,
     noPromptTemplates: true,
     noThemes: true,
+    // The loader would search from configCwd (the worktree copy for a worktree
+    // spawn), so it loads none and the override supplies the main session's.
     noContextFiles: true,
+    agentsFilesOverride: contextFiles ? () => ({ agentsFiles: options.contextFiles ?? [] }) : undefined,
     systemPromptOverride: () => systemPrompt,
     appendSystemPromptOverride: () => [],
   });

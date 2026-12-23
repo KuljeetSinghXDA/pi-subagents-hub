@@ -9,6 +9,7 @@
 
 import { randomUUID } from "node:crypto";
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
+import type { AgentRecordEntryData } from "./agent-record-entry.js";
 import { runAgent } from "./agent-runner.js";
 import { getAgentConfig } from "./agent-types.js";
 import { AgentRegistry } from "./manager/agent-registry.js";
@@ -30,6 +31,7 @@ import {
   OnAgentStart,
   OnAgentSteered,
   OnAgentUsage,
+  OnChildSession,
   Pool,
   ResumeOptions,
   releaseGate,
@@ -46,7 +48,7 @@ import { waitForRecord } from "./manager/wait-for-record.js";
 import { WorktreeCoordinator } from "./manager/worktree-coordinator.js";
 import { assignHandle, handleBase } from "./mention.js";
 import { describeModel } from "./model-resolver.js";
-import type { AgentRecord, AgentTombstone, MentionResolution, SubagentType } from "./types.js";
+import type { AgentRecord, AgentTombstone, ChildSessionIds, ContextFile, MentionResolution, SubagentType } from "./types.js";
 import { addUsage } from "./usage.js";
 
 export * from "./manager/agent-registry.js";
@@ -65,6 +67,21 @@ export class AgentManager {
   private onCompact?: OnAgentCompact;
   private onUsage?: OnAgentUsage;
   private onSteered?: OnAgentSteered;
+  private onCheckpoint?: OnAgentStart;
+  private onChildSession?: OnChildSession;
+  /**
+   * Removed records whose session is still shutting down, by session id. A reopen of
+   * the same session in that window sends the old `disposed` first, so it cannot
+   * arrive after the new `session-created` and unregister the live session. Quit
+   * awaits the shutdowns, so their `disposed` still precedes `subagents:disposed`.
+   */
+  private disposing = new Map<string, { record: AgentRecord; shutdown: Promise<void> }>();
+  /**
+   * Set by `dispose()`. A run still creating its session then reaches binding anyway
+   * (a stop skips only the prompt), and must not announce a session after
+   * `subagents:disposed` that nothing would ever dispose.
+   */
+  private shutDown = false;
   private startups = new Map<string, Promise<void>>();
   /**
    * Runs whose promise has not settled yet, whatever their status says.
@@ -75,6 +92,12 @@ export class AgentManager {
    */
   private unsettled = new Set<Promise<unknown>>();
   private maxConcurrentNested = DEFAULT_MAX_CONCURRENT_NESTED;
+  /**
+   * The main session's context files, handed to every agent this manager starts
+   * — top-level, nested, workflow and RPC alike. Set at session start from pi's
+   * discovery, then at each prompt to the files the session actually loaded.
+   */
+  private mainContextFiles?: ContextFile[];
 
   get runningBackground(): number {
     return this.pool.runningBackground;
@@ -102,12 +125,16 @@ export class AgentManager {
     onCompact?: OnAgentCompact,
     onUsage?: OnAgentUsage,
     onSteered?: OnAgentSteered,
+    onCheckpoint?: OnAgentStart,
+    onChildSession?: OnChildSession,
   ) {
     this.onComplete = onComplete;
     this.onStart = onStart;
     this.onCompact = onCompact;
     this.onUsage = onUsage;
     this.onSteered = onSteered;
+    this.onCheckpoint = onCheckpoint;
+    this.onChildSession = onChildSession;
     this.pool = new ConcurrencyPool(maxConcurrent);
     this.cleanupInterval = setInterval(() => this.cleanup(), 60_000);
     this.cleanupInterval.unref();
@@ -129,6 +156,11 @@ export class AgentManager {
 
   getMaxConcurrentForeground(): number {
     return this.pool.getMaxConcurrentForeground();
+  }
+
+  /** Record the main session's context files, for every agent started from now on. */
+  setMainContextFiles(files: readonly ContextFile[]): void {
+    this.mainContextFiles = [...files];
   }
 
   /** Update the cap on running nested children, over which nested spawns are refused. 0 = unlimited. */
@@ -277,6 +309,7 @@ export class AgentManager {
         start: () => this.launch(id, record, args, pool),
         release: () => release(),
       });
+      this.onCheckpoint?.(record);
       options.onQueued?.(id, this.pool.queue.filter(e => e.pool === pool).length - 1);
       return id;
     }
@@ -391,6 +424,7 @@ export class AgentManager {
       inheritContext: options.inheritContext,
       thinkingLevel: options.thinkingLevel,
       structuredOutput: options.structuredOutput,
+      contextFiles: this.mainContextFiles,
       resumeSessionFile: options.resumeSessionFile,
       nested: options.parentAgentId !== undefined,
       workflow: options.workflowId !== undefined,
@@ -421,8 +455,22 @@ export class AgentManager {
         depth: record.depth ?? 1,
         maxSubagentDepth: record.maxSubagentDepth,
       },
+      onBeforeBind: (session) => {
+        const sessionId = session.sessionId;
+        if (!sessionId || this.shutDown) return;
+        const previous = this.disposing.get(sessionId);
+        if (previous) this.childDisposed(previous.record);
+        // The spawning session: the main one, or for a nested agent its parent agent's.
+        const parentSessionId = ctx.sessionManager?.getSessionId?.();
+        record.childSession = parentSessionId ? { sessionId, parentSessionId } : { sessionId };
+        this.onChildSession?.("session-created", record, record.childSession);
+      },
       onSessionCreated: (session) => {
         record.session = session;
+        if (this.shutDown) {
+          void shutdownChildSession(session);
+          return;
+        }
         installPauseGate(record as GatedRecord, session);
         record.sessionFile = session.sessionManager?.getSessionFile?.();
         if (session.model) {
@@ -436,6 +484,9 @@ export class AgentManager {
             }
           }
         }
+        // Binding has resolved. Before the caller's hooks below, so one that throws
+        // cannot suppress it.
+        if (record.childSession) this.onChildSession?.("bound", record, record.childSession);
         if (record.pendingSteers?.length) {
           const queued = record.pendingSteers;
           record.pendingSteers = undefined;
@@ -457,6 +508,7 @@ export class AgentManager {
           });
         }
         options.onSessionCreated?.(session);
+        this.onCheckpoint?.(record);
       },
     })
       .then(async ({ responseText, session, aborted, steered, failure, structuredJson, structuredRetried }) => {
@@ -482,6 +534,9 @@ export class AgentManager {
         }
         record.error = err instanceof Error ? err.message : String(err);
         record.completedAt ??= Date.now();
+        // Failed before the session reached the record (a throwing bind, for one),
+        // so no removal will ever close what was announced.
+        if (!record.session) this.childDisposed(record);
         for (const q of record.questions ?? []) {
           if (q.state === "open" || q.state === "delivered") q.state = "dropped";
         }
@@ -674,6 +729,9 @@ export class AgentManager {
     record.blocking = false;
     record.isBackground = true;
     record.resultConsumed = false;
+    // Now a background run, so it gets the record a background spawn writes at
+    // session creation. Without a session yet, that creation still lies ahead.
+    if (record.session) this.onCheckpoint?.(record);
     this.drainQueue();
     return true;
   }
@@ -692,6 +750,7 @@ export class AgentManager {
       onStart: this.onStart,
       onUsage: this.onUsage,
       onCompact: this.onCompact,
+      onCheckpoint: this.onCheckpoint,
     };
   }
 
@@ -761,6 +820,11 @@ export class AgentManager {
     return this.registry.listTombstones();
   }
 
+  /** Re-learn the names this session's saved agents held on the open session. */
+  restoreTombstones(entries: readonly AgentRecordEntryData[]): void {
+    this.registry.restoreTombstones(entries);
+  }
+
   listAgents(): AgentRecord[] {
     return this.registry.listAgents();
   }
@@ -776,6 +840,9 @@ export class AgentManager {
       if (!record.promise) record.resultConsumed = true;
       this.pool.detachParentAbort(record);
       this.stopGatedRun(record);
+      // The checkpoint saves the stop instead, or the record saved when it was
+      // queued would read as lost.
+      this.onCheckpoint?.(record);
       return true;
     }
 
@@ -848,7 +915,17 @@ export class AgentManager {
     this.registry.agents.delete(id);
     this.pool.pausedQueued.delete(id);
     this.startups.delete(id);
-    void shutdownChildSession(session);
+    const shutdown = shutdownChildSession(session).then(() => this.childDisposed(record));
+    if (record.childSession) this.disposing.set(record.childSession.sessionId, { record, shutdown });
+  }
+
+  /** Announce, once, that a record's child session is gone. */
+  private childDisposed(record: AgentRecord): void {
+    const ids: ChildSessionIds | undefined = record.childSession;
+    if (!ids) return;
+    record.childSession = undefined;
+    this.disposing.delete(ids.sessionId);
+    this.onChildSession?.("disposed", record, ids);
   }
 
   private cleanup() {
@@ -896,13 +973,15 @@ export class AgentManager {
     return this.registry.hasRunning();
   }
 
-  abortAll(): number {
+  /** Abort all running and queued agents immediately; `reason` is stamped on each as `stopReason`. */
+  abortAll(reason?: AgentRecord["stopReason"]): number {
     let count = 0;
     for (const queued of this.pool.queue) {
       const record = this.registry.agents.get(queued.id);
       if (!record || record.status !== "queued") continue;
       record.status = "stopped";
       record.completedAt = Date.now();
+      record.stopReason = reason;
       if (!record.promise) record.resultConsumed = true;
       this.pool.detachParentAbort(record);
       this.stopGatedRun(record);
@@ -914,6 +993,7 @@ export class AgentManager {
         record.abortController?.abort();
         record.status = "stopped";
         record.completedAt = Date.now();
+        record.stopReason = reason;
         count++;
       }
     }
@@ -940,19 +1020,30 @@ export class AgentManager {
   }
 
   async dispose(pi?: ExtensionAPI): Promise<void> {
+    this.shutDown = true;
     clearInterval(this.cleanupInterval);
     this.dequeue(() => true);
     const records = [...this.registry.agents.values()];
-    const sessions = records.map(record => {
-      cleanupRecordOutput(record);
-      return record.session;
-    });
+    for (const record of records) cleanupRecordOutput(record);
     this.registry.agents.clear();
     this.startups.clear();
     this.pool.pausedQueued.clear();
     if (pi) {
       this.worktrees.pruneAll(pi);
     }
-    await Promise.all(sessions.map(session => shutdownChildSession(session)));
+    // Awaited, unlike the eviction path: pi awaits this extension's
+    // `session_shutdown` handler and the process exits right after it returns, so
+    // anything left unawaited here never runs at all. Bounded — each call carries
+    // its own ceiling, concurrently. Each `disposed` follows its child's own
+    // `session_shutdown`, and all of them precede `subagents:disposed`, which
+    // index.ts emits once this resolves.
+    await Promise.all([
+      ...records.map(async record => {
+        await shutdownChildSession(record.session);
+        this.childDisposed(record);
+      }),
+      // Evicted just before quit, still shutting down.
+      ...[...this.disposing.values()].map(pending => pending.shutdown),
+    ]);
   }
 }

@@ -2,7 +2,7 @@ import { defineTool, type ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Container, Text } from "@earendil-works/pi-tui";
 import { Type } from "typebox";
 import { isTopLevelAgent } from "../agent-manager.js";
-import { findAgentRecordEntry, formatSavedAgentRecord } from "../agent-record-entry.js";
+import { type AgentRecordEntryData, findAgentRecordEntry, formatSavedAgentRecord, savedEntryAsNow } from "../agent-record-entry.js";
 import { getAgentConversation, SUBAGENT_TOOL_NAMES, steerAgent } from "../agent-runner.js";
 import type { CompletionOutbox } from "../completion-outbox.js";
 import { formatLifetimeTokens, markdownText, textResult } from "../entry/renderers.js";
@@ -55,6 +55,21 @@ export function registerToolReportingUsage(
   pi.registerTool(withUsageReporting(tool, isReportUsageEnabled, pendingUsage));
 }
 
+/** AgentDetails for a run answered from its saved record, which keeps no usage stats. */
+function savedRecordDetails(saved: AgentRecordEntryData): Record<string, unknown> {
+  return {
+    displayName: getDisplayName(saved.type),
+    description: saved.description,
+    subagentType: saved.type,
+    toolUses: 0,
+    tokens: "",
+    durationMs: (saved.completedAt ?? saved.startedAt) - saved.startedAt,
+    status: saved.status,
+    agentId: saved.id,
+    ...(saved.error !== undefined ? { error: saved.error } : {}),
+  };
+}
+
 export function createGetResultTool(deps: InspectToolsDeps) {
   const { resolveAgentRef, resolveMention, isShowCostEnabled, outbox } = deps;
 
@@ -80,8 +95,9 @@ export function createGetResultTool(deps: InspectToolsDeps) {
           resolved === undefined,
         );
         if (saved) {
-          outbox.cancel(saved.id);
-          return textResult(formatSavedAgentRecord(saved));
+          const current = savedEntryAsNow(saved);
+          outbox.cancel(current.id);
+          return textResult(formatSavedAgentRecord(current), savedRecordDetails(current));
         }
       }
       if (!record || !isTopLevelAgent(record)) {
@@ -111,7 +127,7 @@ export function createGetResultTool(deps: InspectToolsDeps) {
 
       const header =
         `Agent: ${record.id}${record.alias ? ` (${record.alias})` : ""}\n` +
-        `Type: ${displayName} | Status: ${record.status}${getStatusNote(record.status)} | ${statsParts.join(" | ")}\n` +
+        `Type: ${displayName} | Status: ${record.status}${getStatusNote(record.status, record.stopReason)} | ${statsParts.join(" | ")}\n` +
         `Description: ${record.description}\n\n`;
 
       let body: string;
@@ -142,7 +158,24 @@ export function createGetResultTool(deps: InspectToolsDeps) {
         }
       }
 
-      return textResult(header + body + (conversationPart ?? ""), { header, body, conversation: conversationPart });
+      // `details` carries the id and status for hosts that track agents from tool
+      // results: reading the result cancels the completion notification, which
+      // was otherwise their only sign that the agent finished. `header`/`body`
+      // keep the fork renderer's split.
+      return textResult(header + body + (conversationPart ?? ""), {
+        header,
+        body,
+        conversation: conversationPart,
+        displayName,
+        description: record.description,
+        subagentType: record.type,
+        toolUses: record.toolUses,
+        tokens,
+        durationMs: (record.completedAt ?? Date.now()) - record.startedAt,
+        status: record.status,
+        agentId: record.id,
+        error: record.error,
+      });
     },
 
     renderResult(result, _options, theme, renderContext) {

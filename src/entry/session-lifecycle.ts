@@ -1,10 +1,13 @@
 import {
   type ExtensionAPI,
   type ExtensionContext,
+  getAgentDir,
+  loadProjectContextFiles,
   SessionManager,
 } from "@earendil-works/pi-coding-agent";
 import { isKeyRelease, matchesKey } from "@earendil-works/pi-tui";
 import type { AgentManager } from "../agent-manager.js";
+import { latestAgentRecordEntries } from "../agent-record-entry.js";
 import type { ParkGateController } from "../commands/pause-state.js";
 import type { CompletionOutbox } from "../completion-outbox.js";
 import { type RpcHandle, registerRpcHandlers } from "../cross-extension-rpc.js";
@@ -18,12 +21,15 @@ import {
 } from "../pause-store.js";
 import type { SubagentScheduler } from "../schedule.js";
 import { resolveStorePath, ScheduleStore } from "../schedule-store.js";
+import { savedSubagentInfo } from "../subagent-info.js";
 import type { AgentRecord } from "../types.js";
 import type { AgentWidget, UICtx } from "../ui/agent-widget.js";
 import type { ViewerBackgroundAction } from "../ui/conversation-viewer.js";
 import type { FleetList, FleetUICtx } from "../ui/fleet-list.js";
+import { latestWorkflowRunEntries, saveWorkflowRun } from "../workflow/entry.js";
 import type { WorkflowTask } from "../workflow/task.js";
-import { toWorkflowDetail, toWorkflowInfo } from "../workflow-info.js";
+import { savedWorkflowDetail, toWorkflowDetail, toWorkflowInfo } from "../workflow-info.js";
+import { buildLostWorkNotice } from "./lost-work.js";
 
 const MANAGER_KEY = Symbol.for("pi-subagents:manager");
 
@@ -62,6 +68,7 @@ export interface AgentLifecycleFeatures {
   isSchedulingEnabled: () => boolean;
   isWorkflowsEnabled: () => boolean;
   resolveWorkflowCollisions: (ctx: ExtensionContext) => void;
+  applyAgentToolSwitch: (ctx: ExtensionContext) => void;
   runWorkflowFlag: (ctx: ExtensionContext) => void;
   registerMentionProvider: (ctx: ExtensionContext) => void;
   registerTurnGroup: () => void;
@@ -162,7 +169,9 @@ export function registerSessionLifecycle(
     resumeAgentById,
     resolveAgentRef,
     isSchedulingEnabled,
+    isWorkflowsEnabled,
     resolveWorkflowCollisions,
+    applyAgentToolSwitch,
     runWorkflowFlag,
     onSessionTeardown,
     registerMentionProvider,
@@ -205,6 +214,19 @@ export function registerSessionLifecycle(
       handoff.watchHandoffKey(ctx.ui);
     }
     manager.clearCompleted(true);
+    // This session's own agents, by name, so `@handle` and `get_subagent_result`
+    // reach them after a reload or a restart as they did before it.
+    manager.restoreTombstones(latestAgentRecordEntries(ctx.sessionManager.getBranch()));
+    // Until this session's first prompt hands over the files it loaded, agents
+    // get what pi discovers for it: from this session's cwd, the way pi's CLI
+    // does, and none under --no-context-files. A `--subagents-workflow-file` run
+    // starts here, before any prompt. Replaces the previous session's list, which
+    // may belong to another project.
+    manager.setMainContextFiles(
+      process.argv.some(a => a === "--no-context-files" || a === "-nc")
+        ? []
+        : loadProjectContextFiles({ cwd: ctx.cwd, agentDir: getAgentDir() }),
+    );
     if (!rpcHandle) {
       rpcHandle = registerRpcHandlers({
         events: pi.events,
@@ -213,7 +235,10 @@ export function registerSessionLifecycle(
         workflows: {
           get: (id) => {
             const task = workflowTasks.get(id);
-            return task === undefined ? undefined : toWorkflowDetail(task);
+            if (task) return toWorkflowDetail(task);
+            const current = getCurrentCtx();
+            const entry = current && latestWorkflowRunEntries(current.sessionManager.getBranch()).find(e => e.runId === id);
+            return entry ? savedWorkflowDetail(entry) : undefined;
           },
           list: () => [...workflowTasks.values()].map(task => toWorkflowInfo(task)),
         },
@@ -221,6 +246,12 @@ export function registerSessionLifecycle(
           spawn: spawnTopLevel,
           awaitStartup: (id) => manager.awaitStartup(id),
           getRecord: (id) => manager.getRecord(id),
+          getSaved: (id) => {
+            const current = getCurrentCtx();
+            if (!current) return undefined;
+            const entry = latestAgentRecordEntries(current.sessionManager.getBranch()).find(e => e.id === id);
+            return entry ? savedSubagentInfo(entry) : undefined;
+          },
           listAgents: () => manager.listAgents(),
           // The notification can wait for the parent's next boundary or for its
           // group, so "settled" and "reported" are different states (#103).
@@ -292,12 +323,29 @@ export function registerSessionLifecycle(
 
     registerMentionProvider(ctx);
     resolveWorkflowCollisions(ctx);
+    applyAgentToolSwitch(ctx);
     runWorkflowFlag(ctx);
   });
+
+  // pi restores the branch's saved tool set on tree navigation, and the branch
+  // may carry a different switch entry.
+  pi.on("session_tree", (_event, ctx) => { applyAgentToolSwitch(ctx); });
 
   pi.on("session_before_switch", () => {
     manager.clearCompleted(true);
     scheduler.stop();
+  });
+
+  // The same event carries the context files this session loaded, which a
+  // replace-mode subagent receives (as a Claude Code subagent gets the CLAUDE.md
+  // files of its main conversation). Read here because a tool's ctx has no
+  // getSystemPromptOptions(); it reflects --no-context-files, the host's loader
+  // options and any extension's override, as of the handlers that ran before.
+  pi.on("before_agent_start", (event, ctx) => {
+    if (event.systemPromptOptions) {
+      manager.setMainContextFiles(event.systemPromptOptions.contextFiles ?? []);
+    }
+    return buildLostWorkNotice(ctx, { manager, workflowTasks, isWorkflowsEnabled });
   });
 
   pi.on("session_shutdown", async (event, shutdownCtx) => {
@@ -329,7 +377,18 @@ export function registerSessionLifecycle(
         // best-effort
       }
     }
-    for (const task of workflowTasks.values()) task.abortController.abort();
+    for (const task of workflowTasks.values()) {
+      // Marked like the agents below, so a run's settle record that does reach
+      // the session reads as lost, not as a user's kill. A parked run saves its
+      // paused record instead: the next session's pause hint resumes it, and
+      // reporting it lost would contradict `/continue`.
+      if (task.status === "paused") {
+        saveWorkflowRun(pi, task);
+      } else {
+        task.stopReason = "session_end";
+      }
+      task.abortController.abort();
+    }
     workflowTasks.clear();
     try {
       const store = park.pauseStoreFor(shutdownCtx);
@@ -340,7 +399,9 @@ export function registerSessionLifecycle(
     } catch {
       // best-effort
     }
-    manager.abortAll();
+    // Marked so a stop that does reach the session reads as lost, not as the
+    // user's: the next session reports it (findLostAgentEntries).
+    manager.abortAll("session_end");
     groupJoin.dispose();
     widget.dispose();
     outbox.dispose();

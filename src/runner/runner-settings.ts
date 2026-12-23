@@ -5,6 +5,7 @@
 import type { Model } from "@earendil-works/pi-ai";
 import { getAgentConfig } from "../agent-types.js";
 import { resolveModel } from "../model-resolver.js";
+import type { SessionLayout } from "../types.js";
 
 /** Default max turns. undefined = unlimited (no turn limit). */
 let defaultMaxTurns: number | undefined;
@@ -56,6 +57,19 @@ let rememberAgents = true;
 export function getRememberAgents(): boolean { return rememberAgents; }
 /** Set whether subagent sessions are persisted by default. */
 export function setRememberAgents(b: boolean): void { rememberAgents = b; }
+
+/**
+ * Where a persisted subagent session is created, from the `sessionLayout`
+ * setting. `per-parent` by default: pi reads its sessions folder one level
+ * deep, so a child saved in a folder of its own stays out of `--continue`,
+ * `/resume` and id lookup, which then show only the user's conversations.
+ */
+let sessionLayout: SessionLayout = "per-parent";
+
+/** Where persisted subagent sessions are created. */
+export function getSessionLayout(): SessionLayout { return sessionLayout; }
+/** Set where persisted subagent sessions are created. */
+export function setSessionLayout(layout: SessionLayout): void { sessionLayout = layout; }
 
 /** Additional turns allowed after the soft limit steer message. */
 let graceTurns = 5;

@@ -15,7 +15,7 @@
  * NOTE: the extension is bound in `tui` mode here; the headless drain would hold
  * these ownership scenarios open until their held children settle.
  */
-import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { type Context, getCurrentTools, type ToolCall } from "@earendil-works/pi-ai";
@@ -26,6 +26,7 @@ import {
   agentCall,
   type FauxResponder,
   type PrintModeRun,
+  removeSessionDir,
   runPrintMode,
 } from "./helpers/print-mode-runner.js";
 
@@ -154,7 +155,7 @@ describe("PR #164 nested agents through the real print-mode boundary", () => {
   afterEach(async () => {
     await run?.dispose();
     run = undefined;
-    if (cwd) rmSync(cwd, { recursive: true, force: true });
+    if (cwd) await removeSessionDir(cwd);
     cwd = undefined;
   });
 

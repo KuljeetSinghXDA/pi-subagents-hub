@@ -17,6 +17,19 @@ import { tmpdir } from "node:os";
 import { join, relative } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 
+/**
+ * Resolve a path with the platform's native realpath, expanding Windows 8.3
+ * short names. Falls back to the JS realpath when the native call rejects
+ * (for example a path with a trailing dot/space segment on Windows).
+ */
+function nativeRealpath(path: string): string {
+  try {
+    return realpathSync.native(path);
+  } catch {
+    return realpathSync(path);
+  }
+}
+
 export interface WorktreeInfo {
   /** Absolute path to the worktree directory (the copied repo's root). */
   path: string;
@@ -135,9 +148,12 @@ export async function createWorktree(
     // Where cwd sits inside the repo ("" at the root): the agent must work at
     // the same subdirectory inside the copy, or a monorepo-package cwd would
     // silently widen to the whole repo. realpath both sides — git emits
-    // resolved paths while cwd may arrive through a symlink (macOS /tmp).
+    // resolved paths while cwd may arrive through a symlink (macOS /tmp) or,
+    // on Windows, as an 8.3 short name (C:\Users\RUNNER~1). Only the native
+    // realpath expands those; the JS one keeps them, and relative() then
+    // climbs out of the worktree back into the original checkout.
     const topLevel = await git(pi, cwd, ["rev-parse", "--show-toplevel"], 5000);
-    subdir = relative(realpathSync(topLevel), realpathSync(cwd));
+    subdir = relative(nativeRealpath(topLevel), nativeRealpath(cwd));
   } catch {
     return undefined;
   }

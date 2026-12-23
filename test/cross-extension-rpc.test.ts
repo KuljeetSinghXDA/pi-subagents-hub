@@ -75,6 +75,7 @@ describe("cross-extension RPC", () => {
       pauseAgent: vi.fn().mockReturnValue(true),
       resumeAgent: vi.fn().mockResolvedValue(true),
       getRecord: vi.fn().mockReturnValue({}),
+      getSaved: vi.fn().mockReturnValue(undefined),
       listAgents: vi.fn().mockReturnValue([record()]),
       waitForSettled: vi.fn().mockResolvedValue(true),
       isSettling: vi.fn().mockReturnValue(false),
@@ -108,6 +109,7 @@ describe("cross-extension RPC", () => {
         expect.arrayContaining([
           "get", "list", "notification-pending", "workflow-events", "workflow-get", "workflow-list",
           "stop-settles", "settling", "workflow-result", "workflow-args", "workflow-logs",
+          "child-sessions", "saved-records",
         ]),
       );
     });

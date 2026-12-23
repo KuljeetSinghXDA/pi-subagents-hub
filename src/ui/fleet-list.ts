@@ -18,10 +18,11 @@ import { hasAgentBadge, renderAgentRecordName } from "../agent-color.js";
 import type { AgentManager } from "../agent-manager.js";
 import type { AgentRecord, UIStyle, ViewerStyle } from "../types.js";
 import { getLifetimeCost, getLifetimeTotal } from "../usage.js";
+import { formatElapsedCompact } from "../workflow/progress.js";
 import type { WorkflowRunControls } from "./agent-hub.js";
 import { openAgentHub } from "./agent-hub.js";
 import { buildAgentHierarchy } from "./agent-tree.js";
-import { type AgentActivity, buildInvocationTags, formatCost, formatFleetElapsed, formatFleetTokens, type Theme } from "./agent-widget.js";
+import { type AgentActivity, buildInvocationTags, formatCost, formatFleetTokens, type Theme } from "./agent-widget.js";
 import { type ViewerBackgroundAction } from "./conversation-viewer.js";
 import type { WorkflowDialogSource } from "./workflow-view.js";
 
@@ -34,9 +35,9 @@ const TICK_MS = 200;
 /** How long a finished agent lingers in the list before it drops out. */
 const FINISHED_LINGER_MS = 4000;
 
-// Fleet-row format helpers moved to agent-widget (shared with the agent hub);
+// Fleet-row token formatter lives in agent-widget (shared with the agent hub);
 // re-exported here for the established import path.
-export { formatFleetElapsed, formatFleetTokens } from "./agent-widget.js";
+export { formatFleetTokens } from "./agent-widget.js";
 
 /** Minimal UI surface the FleetView needs from `ctx.ui` (structural subset). */
 export type FleetUICtx = {
@@ -882,7 +883,7 @@ export class FleetList {
     // Frozen once the run settles, exactly as an agent's clock is.
     const elapsed = (workflow.completedAt ?? Date.now()) - workflow.startedAt;
     const agents = `${workflow.doneCount}/${workflow.totalCount} agent${workflow.totalCount === 1 ? "" : "s"}`;
-    return rightAlign(left, muted(`${agents} · ${formatFleetElapsed(elapsed)} · ${formatFleetTokens(workflow.tokens)}`), width);
+    return rightAlign(left, muted(`${agents} · ${formatElapsedCompact(elapsed)} · ${formatFleetTokens(workflow.tokens)}`), width);
   }
 
   private renderAgentRow(
@@ -926,7 +927,7 @@ export class FleetList {
     const tokens = getLifetimeTotal(record.ownUsage);
     const elapsedMs = (record.completedAt ?? Date.now()) - record.startedAt; // freezes once finished
     const cost = this.showCost() ? formatCost(getLifetimeCost(record.ownUsage)) : "";
-    const stats = `${formatFleetElapsed(elapsedMs)} · ${formatFleetTokens(tokens)}${cost ? ` · ${cost}` : ""}`;
+    const stats = `${formatElapsedCompact(elapsedMs)} · ${formatFleetTokens(tokens)}${cost ? ` · ${cost}` : ""}`;
     const right = selected ? theme.fg("text", stats) : theme.fg("dim", stats);
     return rightAlign(left, right, width);
   }

@@ -6,12 +6,15 @@ import {
   getGraceTurns,
   getHeadlessWaitMinutes,
   getRememberAgents,
+  getSessionLayout,
   getUncutPromptProviders,
   setDefaultMaxTurns,
   setGraceTurns,
   setHeadlessWaitMinutes,
   setRememberAgents,
+  setSessionLayout,
 } from "../agent-runner.js";
+import { AGENT_TOOL_OFF_MESSAGE, AGENT_TOOL_ON_MESSAGE } from "../agent-tool-switch.js";
 import {
   getAvailableTypes,
   getFallbackSubagent,
@@ -34,6 +37,7 @@ import {
 } from "../package-resources.js";
 import type { SubagentScheduler } from "../schedule.js";
 import {
+  type AgentToolExposureMode,
   MAX_HEADLESS_WAIT_MINUTES,
   type SubagentsSettings,
   saveAndEmitChanged,
@@ -43,6 +47,7 @@ import type {
   AgentMentionMode,
   CacheRetentionSetting,
   JoinMode,
+  SessionLayout,
   UIStyle,
   ViewerStyle,
 } from "../types.js";
@@ -93,6 +98,10 @@ export interface SettingsMenuDeps {
   getToolDescriptionMode: () => ToolDescriptionMode;
   getWorkflowReference: () => "inline" | "skill";
   setWorkflowReference: (mode: "inline" | "skill") => void;
+  getAgentToolExposure: () => AgentToolExposureMode;
+  setAgentToolExposure: (mode: AgentToolExposureMode) => void;
+  /** The Settings row's note when this session overrides the setting with `/agents tool`. */
+  getAgentToolNote: () => string;
   setToolDescriptionMode: (m: ToolDescriptionMode) => void;
   /** The active session's project root: where this menu reads and writes settings. */
   getConfigCwd: () => string;
@@ -156,7 +165,9 @@ export function snapshotSettings(deps: SettingsMenuDeps) {
     fleetView: deps.isFleetViewEnabled(),
     agentMentions: deps.getAgentMentionMode(),
     rememberAgents: getRememberAgents(),
+    sessionLayout: getSessionLayout(),
     workflowReference: deps.getWorkflowReference(),
+    agentToolExposure: deps.getAgentToolExposure(),
     toolDescriptionMode: deps.getToolDescriptionMode(),
     uncutPromptProviders: defaultUncut ? undefined : uncutPromptProviders,
   } satisfies SubagentsSettings;
@@ -334,6 +345,21 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
           : "Workflow reference inlined in the tool description (applies on the next pi session)",
         deps,
       );
+    },
+  },
+  {
+    id: "agentToolExposure",
+    label: "Agent tool exposure",
+    description: (deps) =>
+      "Whether the model gets the Agent tool: on (default) or off (the model can't start agents itself; "
+      + "workflows, @type mentions and running agents still work). /agents tool on|off for one session. Applies now"
+      + deps.getAgentToolNote(),
+    getValues: () => ["on", "off"],
+    getCurrent: (deps) => deps.getAgentToolExposure(),
+    apply: (value, ctx, deps) => {
+      const mode = value === "off" ? "off" : "on";
+      deps.setAgentToolExposure(mode);
+      notifyApplied(ctx, mode === "off" ? AGENT_TOOL_OFF_MESSAGE : AGENT_TOOL_ON_MESSAGE, deps);
     },
   },
   {
@@ -670,12 +696,25 @@ export const SETTINGS_DESCRIPTORS: readonly SettingDescriptor[] = [
   {
     id: "rememberAgents",
     label: "Remember agents",
-    description: "Persist subagent sessions so `@handle` can resume one long after it finished (they also appear in /resume)",
+    description: "Persist subagent sessions so `@handle` can resume one long after it finished",
     getCurrent: () => (getRememberAgents() ? "on" : "off"),
     apply: (value, ctx, deps) => {
       const enabled = value === "on";
       setRememberAgents(enabled);
       notifyApplied(ctx, `Remember agents ${enabled ? "enabled" : "disabled"}`, deps);
+    },
+  },
+  {
+    id: "sessionLayout",
+    label: "Subagent session layout",
+    description:
+      "per-parent: saved in a folder named after this session, out of /resume and --continue; "
+      + "flat: pi's own session folder, listed in /resume",
+    getValues: () => ["per-parent", "flat"],
+    getCurrent: () => getSessionLayout(),
+    apply: (value, ctx, deps) => {
+      setSessionLayout(value as SessionLayout);
+      notifyApplied(ctx, `Subagent session layout set to ${value}`, deps);
     },
   },
   {

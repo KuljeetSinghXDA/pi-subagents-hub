@@ -1,6 +1,6 @@
 import type { ExtensionAPI, ExtensionContext } from "@earendil-works/pi-coding-agent";
 import { AgentManager, isTopLevelAgent } from "../agent-manager.js";
-import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData } from "../agent-record-entry.js";
+import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, lostWorkEligible } from "../agent-record-entry.js";
 import { syncPauseManifest } from "../commands/pause-continue.js";
 import type { ParkGateController } from "../commands/pause-state.js";
 import type { CompletionOutbox } from "../completion-outbox.js";
@@ -204,7 +204,9 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
       if (currentCtx) syncPauseManifest(currentCtx, park, manager);
 
       if (record.status === "paused") {
-        pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
+        try {
+          pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
+        } catch { /* stale `pi` after shutdown */ }
         agentActivity.delete(record.id);
         widget.update();
         fleet.update();
@@ -233,7 +235,9 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
 
     // Persist the final record: get_subagent_result answers from it once the
     // live record is gone, and other extensions reconstruct history from it.
-    pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
+    try {
+      pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
+    } catch { /* stale `pi` after shutdown */ }
 
     if (record.resultConsumed) {
       agentActivity.delete(record.id);
@@ -304,6 +308,22 @@ export function createManagerSetup(deps: ManagerSetupDeps) {
     }
   }, (record, message) => {
     emitLifecycle("subagents:steered", { ...toSubagentInfo(record), message });
+  }, (record) => {
+    // A `queued` or `running` record, so an agent the process loses before it
+    // settles still leaves something behind: the next session reports it and
+    // resume can reopen it (findLostAgentEntries). The settle record supersedes
+    // it. Written when the agent is queued, again once the session file is
+    // known, since that is what makes it reopenable, and when a queued agent is
+    // stopped, which sends no completion. Detached spawns (`isBackground`
+    // undefined, e.g. RPC) count too.
+    if (!isTopLevelAgent(record) || !lostWorkEligible(record)) return;
+    try {
+      pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
+    } catch { /* stale `pi` after a session replacement */ }
+  }, (event, record, ids) => {
+    // Channel names and the two ids follow the subagent adapter convention that
+    // permission extensions such as @gotgenes/pi-permission-system listen for (#332).
+    emitLifecycle(`subagents:child:${event}`, { ...toSubagentInfo(record), ...ids });
   });
 
   async function startBackgroundResume(

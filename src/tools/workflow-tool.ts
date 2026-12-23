@@ -13,7 +13,13 @@ import type { AgentActivity, AgentWidget } from "../ui/agent-widget.js";
 import type { FleetList, FleetWorkflow } from "../ui/fleet-list.js";
 import { renderWorkflowCard } from "../ui/workflow-card.js";
 import { decideWorkflowCollision } from "../workflow/collisions.js";
-import { WORKFLOW_ENTRY_TYPE, type WorkflowEntryData, workflowEntryData } from "../workflow/entry.js";
+import {
+  latestWorkflowRunEntries,
+  saveWorkflowRun,
+  WORKFLOW_ENTRY_TYPE,
+  type WorkflowEntryData,
+  workflowEntryData,
+} from "../workflow/entry.js";
 import { createWorkflowHost } from "../workflow/host.js";
 import { appendJournal, readJournal, type WorkflowJournalEntry } from "../workflow/journal.js";
 import { extractMeta, type WorkflowMeta, workflowCallName } from "../workflow/meta.js";
@@ -123,8 +129,11 @@ export async function runWorkflowTask(
   } catch (err) {
     failWorkflowTask(task, err instanceof Error ? err.message : String(err));
   } finally {
-    // Brackets the run: a mirror that saw no start would otherwise never learn
-    // the run ended. Per-agent detail is pulled (`workflow_get`), not pushed.
+    // Save the final record for every launch path (tool, /continue relaunch,
+    // --subagents-workflow-file), then bracket the run on the bus: a mirror that
+    // saw no start would otherwise never learn the run ended. Per-agent detail
+    // is pulled (`workflow_get`), not pushed.
+    saveWorkflowRun(pi, task);
     announce("subagents:workflow_settled", () => ({ ...toWorkflowInfo(task), ...workflowResult(task) }));
   }
 }
@@ -216,6 +225,7 @@ export async function relaunchWorkflowFromEntry(deps: RelaunchWorkflowDeps): Pro
   });
 
   workflowTasks.set(runId, task);
+  saveWorkflowRun(pi, task);
   widget.update();
   fleet.update();
 
@@ -349,7 +359,9 @@ export function createWorkflowTool(deps: WorkflowToolDeps) {
     },
 
     execute: async (toolCallId, params, _signal, _onUpdate, ctx) => {
-      const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks);
+      // The session's saved records too: a run from before a reload or a
+      // restart is no longer in memory, but its journal still is on disk.
+      const resumeFrom = resolveResumeTarget(params.resumeFromRunId, workflowTasks, latestWorkflowRunEntries(ctx.sessionManager.getBranch()));
       if (resumeFrom !== undefined && !resumeFrom.ok) return textResult(resumeFrom.message);
 
       const resolved = resolveWorkflowScript(
@@ -395,6 +407,7 @@ export function createWorkflowTool(deps: WorkflowToolDeps) {
         ...(replay !== undefined && replay.length > 0 ? { replay, resumedFrom: resumeFrom!.runId } : {}),
       });
       workflowTasks.set(runId, task);
+      saveWorkflowRun(pi, task);
       widget.update();
       fleet.update();
 
@@ -527,6 +540,7 @@ export function runWorkflowFlag(
 
   const task = createWorkflowTask({ id: workflowRunId(), script, scriptPath: path, meta });
   workflowTasks.set(task.id, task);
+  saveWorkflowRun(pi, task);
   widget.update();
   fleet.update();
   report(`Running workflow ${meta.name}…`, "info");

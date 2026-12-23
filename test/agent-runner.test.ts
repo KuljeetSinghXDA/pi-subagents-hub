@@ -1,6 +1,6 @@
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { homedir, tmpdir } from "node:os";
-import { join } from "node:path";
+import { join, resolve } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Harness } from "@earendil-works/pi-durable";
 import { createReadTool } from "@earendil-works/pi-durable/tools";
@@ -151,6 +151,7 @@ vi.mock("../src/agent-types.js", () => ({
     skills: false,
     systemPrompt: "You are Explore.",
     promptMode: "replace",
+    noContextFiles: true,
     inheritContext: false,
     runInBackground: false,
     isolated: false,
@@ -208,6 +209,7 @@ import {
   setDefaultMaxTurns,
   setGraceTurns,
   setRememberAgents,
+  setSessionLayout,
 } from "../src/agent-runner.js";
 import { compileJsonSchema } from "../src/workflow/json-schema.js";
 
@@ -298,6 +300,7 @@ beforeEach(() => {
   // The setting is process-global; a test that flips it must not leak the
   // flip into the next one.
   setRememberAgents(true);
+  setSessionLayout("per-parent");
   settingsManagerGetSessionDir.mockReset();
   settingsManagerGetSessionDir.mockReturnValue(undefined);
   settingsManagerCreate.mockClear();
@@ -604,14 +607,14 @@ describe("agent-runner final output capture", () => {
     setUncutPromptProviders(DEFAULT_UNCUT_PROMPT_PROVIDERS);
   });
 
-  it("suppresses AGENTS.md/CLAUDE.md/APPEND_SYSTEM.md for subagents", async () => {
+  it("suppresses APPEND_SYSTEM.md for subagents", async () => {
     const { session } = createSession("ISOLATED");
     createAgentSession.mockResolvedValue({ session });
 
     await runAgent(ctx, "Explore", "Say ISOLATED", { pi });
 
-    // noContextFiles skips AGENTS.md/CLAUDE.md at the loader source;
     // appendSystemPromptOverride suppresses APPEND_SYSTEM.md (no flag equivalent).
+    // Which agents get AGENTS.md/CLAUDE.md is covered in the loader override test below.
     expect(defaultResourceLoaderCtor).toHaveBeenCalledWith(
       expect.objectContaining({
         noContextFiles: true,
@@ -621,6 +624,28 @@ describe("agent-runner final output capture", () => {
     // The override returns an empty list so any loaded sources are discarded.
     const ctorArgs = defaultResourceLoaderCtor.mock.calls[0][0];
     expect(ctorArgs.appendSystemPromptOverride(["would-be-loaded"])).toEqual([]);
+  });
+
+  it("supplies the main session's context files to replace-mode agents only", async () => {
+    const files = [{ path: "/p/AGENTS.md", content: "RULE" }];
+
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    createAgentSession.mockResolvedValue({ session: createSession("OK").session });
+    await runAgent(ctx, "general-purpose", "go", { pi, contextFiles: files });
+    const replaceArgs = defaultResourceLoaderCtor.mock.calls.at(-1)![0];
+    expect(replaceArgs.agentsFilesOverride?.({ agentsFiles: [] })).toEqual({ agentsFiles: files });
+
+    defaultResourceLoaderCtor.mockClear();
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ promptMode: "append" }));
+    createAgentSession.mockResolvedValue({ session: createSession("OK").session });
+    await runAgent(ctx, "general-purpose", "go", { pi, contextFiles: files });
+    expect(defaultResourceLoaderCtor.mock.calls[0][0].agentsFilesOverride).toBeUndefined();
+
+    defaultResourceLoaderCtor.mockClear();
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ noContextFiles: true }));
+    createAgentSession.mockResolvedValue({ session: createSession("OK").session });
+    await runAgent(ctx, "general-purpose", "go", { pi, contextFiles: files });
+    expect(defaultResourceLoaderCtor.mock.calls[0][0].agentsFilesOverride).toBeUndefined();
   });
 
   it("resumeAgent also falls back to the final assistant message text", async () => {
@@ -642,6 +667,36 @@ describe("agent-runner final output capture", () => {
     const setOrder = session.setSessionName.mock.invocationCallOrder[0];
     const bindOrder = session.bindExtensions.mock.invocationCallOrder[0];
     expect(setOrder).toBeLessThan(bindOrder);
+  });
+
+  it("fails a durable run whose child extension aborts through the bound handler", async () => {
+    const { session } = createSession("");
+    let abortHandler: (() => void) | undefined;
+    session.bindExtensions = vi.fn(async (bindings: any) => { abortHandler = bindings.abortHandler; });
+    session.prompt = vi.fn(async () => { abortHandler?.(); });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(abortHandler).toEqual(expect.any(Function));
+    expect(result.aborted).toBe(false);
+    expect(result.failure).toBe("run was aborted");
+  });
+
+  it("calls onBeforeBind synchronously before bindExtensions", async () => {
+    const { session } = createSession("OK");
+    const order: string[] = [];
+    session.bindExtensions = vi.fn(async () => { order.push("bind"); });
+    createAgentSession.mockResolvedValue({ session });
+    const seen: unknown[] = [];
+
+    await runAgent(ctx, "Explore", "go", {
+      pi,
+      onBeforeBind: (s) => { seen.push(s); order.push("beforeBind"); },
+    });
+
+    expect(order).toEqual(["beforeBind", "bind"]);
+    expect(seen[0]).toBe(session);
   });
 
   it("suffixes the session name with a short agentId so parallel spawns are distinguishable", async () => {
@@ -710,6 +765,55 @@ describe("agent-runner failed-final-turn detection (#144)", () => {
 
     expect(result.failure).toBe("stream ended before message_stop");
     expect(result.responseText).toBe("truncated answ");
+  });
+
+  // #494 — an extension inside the child called ctx.abort(): pi ends the run on
+  // an "aborted" turn that no parent stop or turn limit caused.
+  it("flags a final turn aborted from inside the child, with its reason (#494)", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard: model mismatch",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("guard: model mismatch");
+  });
+
+  it("flags an aborted final turn that carries no reason (#494)", async () => {
+    const session = sessionEnding({ role: "assistant", content: [], stopReason: "aborted" });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("run was aborted");
+  });
+
+  it("flags an aborted final turn that left partial text, and keeps the text (#494)", async () => {
+    const session = sessionEnding({
+      role: "assistant", content: [{ type: "text", text: "half an ans" }], stopReason: "aborted", errorMessage: "aborted",
+    });
+    createAgentSession.mockResolvedValue({ session });
+
+    const result = await runAgent(ctx, "Explore", "go", { pi });
+
+    expect(result.failure).toBe("aborted");
+    expect(result.responseText).toBe("half an ans");
+  });
+
+  it("resumeAgent flags an aborted resumed turn, not the prior clean one (#494)", async () => {
+    const { session } = createSession("");
+    session.messages.push(
+      { role: "assistant", content: [{ type: "text", text: "PREVIOUS ANSWER" }], stopReason: "stop" },
+    );
+    session.prompt = vi.fn(async () => {
+      session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+    }) as any;
+
+    const result = await resumeAgent(session as any, "go", { type: "Explore" });
+
+    expect(result.failure).toBe("guard");
+    expect(result.text).toBe("");
   });
 
   it("flags a run whose final turn hit the token limit with no text (#144 residual)", async () => {
@@ -1401,7 +1505,69 @@ describe("agent-runner session persistence", () => {
 
     expect(sessionManagerCreate).toHaveBeenCalledWith(
       "/repo",
-      "/repo/.seams/pi-sessions/seam-plan-reviewer",
+      resolve("/repo", ".seams/pi-sessions/seam-plan-reviewer"),
+      { parentSession: "/sessions/parent.jsonl" },
+    );
+  });
+});
+
+describe("agent-runner session layout", () => {
+  /** The shared ctx, with the session id `per-parent` names the folder after. */
+  const parentCtx = { ...ctx, sessionManager: { ...ctx.sessionManager, getSessionId: vi.fn(() => "parent-id") } } as any;
+
+  beforeEach(() => {
+    settingsManagerGetSessionDir.mockReturnValue("/normal/pi/sessions");
+    createAgentSession.mockResolvedValue({ session: createSession("OK").session });
+  });
+
+  it("creates a child in a folder named after its parent session, beside the parent's file", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", join("/sessions", "parent-id"), { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("creates it beside the parent with the flat layout", async () => {
+    setSessionLayout("flat");
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/normal/pi/sessions", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("keeps an agent's own session_dir over the layout", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true, sessionDir: "/agent/own" }));
+
+    await runAgent(parentCtx, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/agent/own", { parentSession: "/sessions/parent.jsonl" });
+  });
+
+  it("leaves a child where pi puts it when its parent has no session file", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ persistSession: true }));
+    const unsaved = { ...parentCtx, sessionManager: { ...parentCtx.sessionManager, getSessionFile: vi.fn(() => undefined) } } as any;
+
+    await runAgent(unsaved, "Explore", "go", { pi });
+
+    expect(sessionManagerCreate).toHaveBeenCalledWith("/tmp", "/normal/pi/sessions", { parentSession: undefined });
+  });
+
+  it("puts the copy another parent's resume makes in that parent's folder", async () => {
+    vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig());
+    sessionManagerOpen.mockReturnValueOnce({
+      kind: "reopened-session-manager",
+      getHeader: () => ({ parentSession: "/sessions/original-parent.jsonl" }),
+      getCwd: () => "/child-cwd",
+    });
+
+    await runAgent(parentCtx, "Explore", "carry on", { pi, resumeSessionFile: "/sessions/original-parent-id/explore.jsonl" });
+
+    expect(sessionManagerForkFrom).toHaveBeenCalledWith(
+      "/sessions/original-parent-id/explore.jsonl",
+      "/child-cwd",
+      join("/sessions", "parent-id"),
       { parentSession: "/sessions/parent.jsonl" },
     );
   });
@@ -1828,6 +1994,24 @@ describe("agent-runner master tool allowlist", () => {
       expect(result.structuredRetried).toBeUndefined();
       // One prompt: the child answered, so there is nothing to ask again.
       expect(session.prompt).toHaveBeenCalledTimes(1);
+    });
+
+    it("does not ask again after the child's own extension aborted the run (#494)", async () => {
+      vi.mocked(getConfig).mockReturnValueOnce(makeConfig({ extensions: true }));
+      vi.mocked(getAgentConfig).mockReturnValueOnce(makeAgentConfig({ extensions: true }));
+      vi.mocked(getToolNamesForType).mockReturnValueOnce(BUILTINS_7);
+      withExtensions({ "/ext/ok.ts": ["ok_ext"] });
+      const { session } = createSession("");
+      session.prompt.mockImplementation(async () => {
+        session.messages.push({ role: "assistant", content: [], stopReason: "aborted", errorMessage: "guard" });
+      });
+      createAgentSession.mockResolvedValue({ session });
+
+      const result = await runAgent(ctx, "Explore", "go", { pi, structuredOutput: STRUCTURED });
+
+      expect(session.prompt).toHaveBeenCalledTimes(1);
+      expect(result.structuredRetried).toBeUndefined();
+      expect(result.failure).toBe("guard");
     });
 
     it("prompts once more when the child answered in prose, and fails if it still does", async () => {
@@ -2618,7 +2802,7 @@ describe("parseExtensionsSpec", () => {
   });
   it("resolves a relative path against cwd and adds its canonical name", () => {
     const spec = parseExtensionsSpec(["./rel/foo.ts"], "/work");
-    expect(spec.paths).toEqual(["/work/rel/foo.ts"]);
+    expect(spec.paths).toEqual([resolve("/work", "rel/foo.ts")]);
     expect(spec.names).toEqual(new Set(["foo"]));
   });
   it("keeps an absolute path as-is", () => {

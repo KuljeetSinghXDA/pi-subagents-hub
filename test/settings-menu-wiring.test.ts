@@ -121,6 +121,14 @@ describe("/agents → Settings filter", () => {
     expect(input).not.toHaveBeenCalledWith("Max concurrency (1+)", "10");
   });
 
+  it("shows the subagent session layout row", async () => {
+    const { context, command, page } = driveSettings([..."session layout"]);
+
+    await command.handler("", context);
+
+    expect(page.screen).toMatch(/Subagent session layout +per-parent/);
+  });
+
   it("Enter after moving down a filtered list opens the row under the cursor", async () => {
     // "turn" matches Grace turns first, then Default max turns, then Output
     // transcript. One Down lands on Default max turns, which is item 2 of the

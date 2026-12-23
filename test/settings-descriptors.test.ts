@@ -57,6 +57,9 @@ function makeMockDeps(): SettingsMenuDeps {
     getToolDescriptionMode: vi.fn(() => "full"),
     getWorkflowReference: vi.fn(() => "inline"),
     setWorkflowReference: vi.fn(),
+    getAgentToolExposure: vi.fn(() => "on"),
+    setAgentToolExposure: vi.fn(),
+    getAgentToolNote: vi.fn(() => ""),
     setToolDescriptionMode: vi.fn(),
     getConfigCwd: vi.fn(() => "/test-dir"),
   };
@@ -90,7 +93,7 @@ describe("settings-descriptors", () => {
   });
 
   it("defines complete and unique descriptors", () => {
-    expect(SETTINGS_DESCRIPTORS.length).toBe(31);
+    expect(SETTINGS_DESCRIPTORS.length).toBe(33);
     expect(SETTINGS_DESCRIPTORS_BY_ID.size).toBe(SETTINGS_DESCRIPTORS.length);
 
     const ids = new Set<string>();
@@ -149,6 +152,20 @@ describe("settings-descriptors", () => {
     expect(deps.setWorkflowReference).toHaveBeenCalledWith("skill");
     expect(ctx.ui.notify).toHaveBeenCalledWith(
       expect.stringContaining("Workflow reference moved to the workflow-authoring skill"),
+      expect.any(String),
+    );
+  });
+
+  it("applies agentToolExposure setting change", () => {
+    const desc = SETTINGS_DESCRIPTORS_BY_ID.get("agentToolExposure")!;
+    expect(desc).toBeDefined();
+    const deps = makeMockDeps();
+    const ctx = makeMockCtx();
+
+    desc.apply("off", ctx, deps);
+    expect(deps.setAgentToolExposure).toHaveBeenCalledWith("off");
+    expect(ctx.ui.notify).toHaveBeenCalledWith(
+      expect.stringContaining("The model can no longer call the Agent tool"),
       expect.any(String),
     );
   });

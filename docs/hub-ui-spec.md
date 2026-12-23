@@ -249,7 +249,7 @@ them.
 
 ```text
 ╭ Agents & Workflows ┬─────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ SUBAGENTS          │ ● migrate-v2  workflow · 3/5 agents · 1m12s (running)                                           │
+│ SUBAGENTS          │ ● migrate-v2  workflow · 3/5 agents · 1m 12s (running)                                           │
 │   ● explore        │   ↳ phase 2 of 4 — migrate · 2 agents in flight                                                 │
 │   ○ audit          │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
 │   ‖ refactor       │ PHASES                                                                                          │
@@ -370,7 +370,7 @@ the viewer (the steer composer's cursor needs them).
 
 ```text
 ╭ Agents & Workflows ┬─────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ SUBAGENTS          │ ● migrate-v2  workflow · 3/5 agents · 1m12s (running)                                           │
+│ SUBAGENTS          │ ● migrate-v2  workflow · 3/5 agents · 1m 12s (running)                                           │
 │   ● explore        │   ↳ phase 2 of 4 — migrate · 1 agent in flight                                                  │
 │   ○ audit          │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
 │   ‖ refactor       │ PHASES                                                                                          │
@@ -451,7 +451,7 @@ events interleaved with its agents' spawns, edits and completions.
 
 ```text
 ╭ Agents & Workflows ┬─────────────────────────────────────────────────────────────────────────────────────────────────╮
-│ migrate-v2         │ ● migrate-v2  workflow · 3/5 agents · 1m12s (running)                                           │
+│ migrate-v2         │ ● migrate-v2  workflow · 3/5 agents · 1m 12s (running)                                           │
 │ PHASES             │   ↳ phase 2 of 4 — migrate · 2 agents in flight                                                 │
 │ ✓ discover         │ ─────────────────────────────────────────────────────────────────────────────────────────────── │
 │ ❯ 2 migrate        │ 12:01:18 run start: 5 agents, 4 phases                                                          │

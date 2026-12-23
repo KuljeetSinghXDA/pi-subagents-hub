@@ -34,6 +34,8 @@ export interface ResumeDeps {
   onStart?: (record: AgentRecord) => void;
   onUsage?: (record: AgentRecord, usage: LifetimeUsage) => void;
   onCompact?: (record: AgentRecord, info: CompactionInfo) => void;
+  /** A checkpoint record changed in a way a later session must see if this process dies. */
+  onCheckpoint?: (record: AgentRecord) => void;
 }
 
 export function settleOutcome(
@@ -211,12 +213,19 @@ export async function resumeRecord(
         },
         release: () => {},
       });
+      deps.onCheckpoint?.(record);
     } else {
       start();
     }
     return record;
   }
 
+  // Foreground resume: run inline and return the settled record. It runs in the
+  // foreground whatever the earlier run did, so its saved record does not read
+  // as a background agent's (a lost one would be reported). It holds no pool
+  // slot and is not `blocking`, so no pool count reads it here and ctrl+b cannot
+  // hand it off.
+  record.isBackground = false;
   record.status = "running";
   record.seenToolCalls = new Set();
   record.startedAt = Date.now();
@@ -298,7 +307,7 @@ export function startResume(
   options: ResumeOptions,
 ): void {
   if (!record.session) return;
-  const { pool, abort, drainQueue, abortOwnedChildren, onComplete, onStart, onUsage, onCompact } = deps;
+  const { pool, abort, drainQueue, abortOwnedChildren, onComplete, onStart, onUsage, onCompact, onCheckpoint } = deps;
 
   record.status = "running";
   record.seenToolCalls = new Set();
@@ -317,6 +326,9 @@ export function startResume(
   if (parentSignal?.aborted) abort(id);
 
   try { options.onStarted?.(); } catch { /* ignore */ }
+  // After onStarted: the wireNewRun hook has created the run's output transcript,
+  // so the checkpoint carries its path.
+  onCheckpoint?.(record);
 
   const settle = () => {
     pool.detachParentAbort(record);

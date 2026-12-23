@@ -10,6 +10,7 @@ import type { ToolActivity } from "../agent-runner.js";
 import type {
   AgentInvocation,
   AgentRecord,
+  ChildSessionIds,
   IsolationMode,
   Pool,
   SubagentType,
@@ -25,6 +26,13 @@ export type OnAgentStart = (record: AgentRecord) => void;
 export type OnAgentSteered = (record: AgentRecord, message: string) => void;
 export type OnAgentCompact = (record: AgentRecord, info: CompactionInfo) => void;
 export type OnAgentUsage = (record: AgentRecord, usage: LifetimeUsage) => void;
+/**
+ * A child session's lifecycle (#332): `session-created` synchronously before its
+ * extensions bind, `bound` once they have, and `disposed` once, when the session
+ * is torn down or the run failed before the session reached the record. Not per run: a finished
+ * agent keeps its session for resume until the record is removed.
+ */
+export type OnChildSession = (event: "session-created" | "bound" | "disposed", record: AgentRecord, ids: ChildSessionIds) => void;
 export type CompactionInfo = { reason: "manual" | "threshold" | "overflow"; tokensBefore: number };
 
 /** Default max concurrent background agents. */

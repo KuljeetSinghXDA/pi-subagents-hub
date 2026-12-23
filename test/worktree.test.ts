@@ -583,7 +583,9 @@ describe("cleanupWorktree — failure path", () => {
     try {
       const wt = (await createWorktree(pi, repoDir, "corrupt", baseDir))!;
       writeFileSync(join(wt.path, "work.txt"), "agent output");
-      // Break the worktree's link back to the repo.
+      // Break the worktree's link back to the repo. Removed first: git for Windows
+      // marks `.git` hidden, and Windows refuses to overwrite a hidden file.
+      rmSync(join(wt.path, ".git"));
       writeFileSync(join(wt.path, ".git"), "gitdir: /nonexistent/path/that/is/not/a/repo");
 
       const result = await cleanupWorktree(pi, repoDir, wt, "corrupted agent");

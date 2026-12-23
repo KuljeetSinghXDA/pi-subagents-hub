@@ -7,7 +7,8 @@ import {
   displayState,
   elapsedMs,
   footerPhaseLabel,
-  formatDuration,
+  formatElapsed,
+  formatElapsedCompact,
   gerund,
   header,
   isLive,
@@ -422,15 +423,39 @@ describe("elapsedMs", () => {
   });
 });
 
-describe("formatDuration", () => {
+describe("formatElapsed", () => {
   it.each([
-    [0, "0ms"],
-    [340, "340ms"],
+    [0, "0s"],
+    [340, "0s"],
+    [-500, "0s"],
     [9000, "9s"],
-    [72_000, "1m12s"],
-    [3_600_000, "60m00s"],
+    [11_600, "11s"],
+    [59_999, "59s"],
+    [60_000, "1m 0s"],
+    [72_000, "1m 12s"],
+    [763_000, "12m 43s"],
+    [763_600, "12m 44s"],
+    [119_600, "2m 0s"],
+    [3_599_600, "1h 0m 0s"],
+    [3_600_000, "1h 0m 0s"],
+    [13_037_000, "3h 37m 17s"],
+    [86_399_600, "1d 0h 0m"],
+    [93_784_000, "1d 2h 3m"],
   ])("formats %ims as %s", (ms, expected) => {
-    expect(formatDuration(ms)).toBe(expected);
+    expect(formatElapsed(ms)).toBe(expected);
+  });
+});
+
+describe("formatElapsedCompact", () => {
+  it.each([
+    [0, "0s"],
+    [11_600, "11s"],
+    [763_000, "12m43s"],
+    [3_600_000, "1h00m"],
+    [13_037_000, "3h37m"],
+    [90_061_000, "1d01h"],
+  ])("formats %ims as %s", (ms, expected) => {
+    expect(formatElapsedCompact(ms)).toBe(expected);
   });
 });
 
@@ -444,7 +469,7 @@ describe("header", () => {
       agentEntry({ index: 1, state: "progress" }),
     ]);
     const line = header(task, meta, groups, 7, 73_000);
-    expect(line.stats).toBe("1/7 agents · 1m12s");
+    expect(line.stats).toBe("1/7 agents · 1m 12s");
     expect(line.name).toBe("review-changes");
     expect(line.subtext).toBe("review the diff");
   });

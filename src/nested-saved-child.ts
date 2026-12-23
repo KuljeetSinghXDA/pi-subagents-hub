@@ -74,29 +74,49 @@ function childOf(file: string, parentSessionFile: string): { type: string; idCha
   return named;
 }
 
+/** The session id from a session file's header line, when readable. */
+function sessionIdOf(file: string): string | undefined {
+  let text: string;
+  try {
+    text = head(file);
+  } catch {
+    return undefined;
+  }
+  const header = parseLine(text.split("\n")[0] ?? "");
+  return header?.type === "session" && typeof header.id === "string" ? header.id : undefined;
+}
+
 /**
  * The saved conversation of the child `ref` names — its full 17-character id,
  * matched against the 8 characters the session name records — among the sessions
  * next to `parentSessionFile` whose header names that file as their parent.
+ * Searches both pi's flat layout there and the per-parent folder named after
+ * the parent session's id (`sessionLayout: "per-parent"`, the default).
  * `"ambiguous"` when several fit.
  */
 export function findSavedChild(parentSessionFile: string | undefined, ref: string): SavedChild | "ambiguous" | undefined {
   if (parentSessionFile === undefined || ref.length !== ID_LENGTH) return undefined;
   const dir = dirname(parentSessionFile);
-  let names: string[];
-  try {
-    names = readdirSync(dir);
-  } catch {
-    return undefined;
-  }
+  const parentId = sessionIdOf(parentSessionFile);
+  const dirs = parentId === undefined ? [dir] : [dir, join(dir, parentId)];
   const idChars = ref.slice(0, NAME_ID_CHARS);
   const found: SavedChild[] = [];
-  for (const name of names) {
-    if (!name.endsWith(".jsonl")) continue;
-    const file = join(dir, name);
-    if (file === parentSessionFile) continue;
-    const child = childOf(file, parentSessionFile);
-    if (child?.idChars === idChars) found.push({ sessionFile: file, type: child.type, id: ref });
+  const seen = new Set<string>();
+  for (const searchDir of dirs) {
+    let names: string[];
+    try {
+      names = readdirSync(searchDir);
+    } catch {
+      continue;
+    }
+    for (const name of names) {
+      if (!name.endsWith(".jsonl")) continue;
+      const file = join(searchDir, name);
+      if (file === parentSessionFile || seen.has(file)) continue;
+      seen.add(file);
+      const child = childOf(file, parentSessionFile);
+      if (child?.idChars === idChars) found.push({ sessionFile: file, type: child.type, id: ref });
+    }
   }
   if (found.length > 1) return "ambiguous";
   return found.length === 1 ? found[0] : undefined;

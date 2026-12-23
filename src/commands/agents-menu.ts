@@ -21,11 +21,12 @@ import { packageNameForPath } from "../package-resources.js";
 import type { SubagentScheduler } from "../schedule.js";
 import type { AgentConfig, AgentRecord, AgentTombstone } from "../types.js";
 import { agentTree } from "../ui/agent-tree.js";
-import { formatDuration, getDisplayName } from "../ui/agent-widget.js";
+import { getDisplayName } from "../ui/agent-widget.js";
 import type { FleetList } from "../ui/fleet-list.js";
 import { showSchedulesMenu } from "../ui/schedule-menu.js";
 import { selectItem } from "../ui/select-item.js";
 import { showWorkflowsMenu, type WorkflowMenuDeps } from "../ui/workflow-menu.js";
+import { formatElapsed } from "../workflow/progress.js";
 import type { WorkflowTask } from "../workflow/task.js";
 import {
   disableAgent,
@@ -393,7 +394,7 @@ export async function showRunningAgents(ctx: ExtensionCommandContext, deps: Agen
 
   const row = await selectItem(ctx.ui, "Running agents", rows, ({ record: a, prefix }) => {
     const dn = getDisplayName(a.type);
-    const dur = formatDuration(a.startedAt, a.completedAt);
+    const dur = formatElapsed((a.completedAt ?? Date.now()) - a.startedAt);
     return `${prefix}${dn} (${a.description}) · ${a.toolUses} tools · ${a.status} · ${dur}`;
   });
   if (!row) return;

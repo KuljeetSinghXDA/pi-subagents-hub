@@ -315,10 +315,10 @@ describe("/agents revive", () => {
     const call = vi.mocked(runAgent).mock.calls.at(-1)!;
     expect(call[3]).toMatchObject({ resumeSessionFile: join(process.cwd(), `${id}-session.jsonl`) });
     expect(cmdCtx.ui.notify).toHaveBeenCalledWith("Reviving @explore", "info");
-    // The new record is a fresh id holding the old handle.
+    // The same id, as `Agent({ resume })` keeps it: one conversation, one id.
     const revived = manager().getRecord((call[3] as any).agentId);
     expect(revived).toBeDefined();
-    expect(revived!.id).not.toBe(id);
+    expect(revived!.id).toBe(id);
     expect(revived!.handle).toBe("explore");
   });
 

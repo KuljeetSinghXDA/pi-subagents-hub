@@ -42,6 +42,7 @@
  * names. See `test/subagents-print-mode-e2e.test.ts` for usage.
  */
 import { mkdtempSync, rmSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -64,6 +65,7 @@ import {
   createAgentSession,
   DefaultResourceLoader,
   getAgentDir,
+  type EventBus as PiEventBus,
   SessionManager,
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
@@ -81,6 +83,19 @@ export interface ManagerHandle {
   waitForAll(): Promise<void>;
   hasRunning(): boolean;
   getRecord(id: string): unknown;
+}
+
+/**
+ * Removes a directory a pi session ran in. When a session ends,
+ * `AgentManager.dispose` starts `git worktree prune` in `process.cwd()` and
+ * does not wait for it, by design. On Windows a running process keeps its cwd
+ * from being removed, so an immediate delete fails with EBUSY until git exits
+ * (measured: always within 50 ms). Async `rm`, because only it retries an
+ * EBUSY on the directory itself; `rmSync` retries only after ENOTEMPTY. Still
+ * fails if the directory stays held for about 5 s.
+ */
+export function removeSessionDir(dir: string): Promise<void> {
+  return rm(dir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
 }
 
 /** A faux reply in any convenient shape; normalized to an AssistantMessage. */
@@ -148,6 +163,10 @@ export interface RunPrintModeOptions {
    * /pause → /continue suite needs to prove cross-restart state.
    */
   sessionManager?: SessionManager;
+  /** The `pi.events` bus extensions share, so a test can listen and call RPC channels. */
+  eventBus?: PiEventBus;
+  /** Extra bindings passed to the parent session's `bindExtensions` (e.g. `onError`). */
+  bindings?: { onError?: (error: unknown) => void };
   /**
    * Force live mode against a specific provider/model (overrides PI_E2E_LIVE).
    * When omitted, live mode is on iff `PI_E2E_LIVE` is truthy. In live mode, if
@@ -378,6 +397,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
     cwd,
     agentDir,
     additionalExtensionPaths: [EXTENSION_PATH, ...(options.extensionPaths ?? [])],
+    eventBus: options.eventBus,
     systemPromptOverride: () => options.systemPrompt ?? DEFAULT_SYSTEM_PROMPT,
     appendSystemPromptOverride: () => [],
     noPromptTemplates: true,
@@ -410,7 +430,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
 
   // Binding fires session_start so the extension initializes and publishes its
   // manager on the global Symbol.
-  await session.bindExtensions({ mode: options.mode ?? "print" });
+  await session.bindExtensions({ mode: options.mode ?? "print", ...(options.bindings ?? {}) });
 
   const manager = (globalThis as Record<symbol, unknown>)[MANAGER_KEY] as
     | ManagerHandle
@@ -486,7 +506,7 @@ export async function runPrintMode(options: RunPrintModeOptions): Promise<PrintM
       else process.env.HOME = prevHome;
       if (hermeticDir) rmSync(hermeticDir, { recursive: true, force: true });
     }
-    if (ownsCwd) rmSync(cwd, { recursive: true, force: true });
+    if (ownsCwd) await removeSessionDir(cwd);
   };
 
   // --- drive the turn under a wall-clock guard ---

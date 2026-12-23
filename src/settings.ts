@@ -10,7 +10,7 @@ import { homedir } from "node:os";
 import { dirname, isAbsolute, join } from "node:path";
 import { getAgentDir } from "@earendil-works/pi-coding-agent";
 import { NO_FALLBACK } from "./agent-types.js";
-import type { AgentMentionMode, CacheRetentionSetting, JoinMode, UIStyle, ViewerStyle } from "./types.js";
+import type { AgentMentionMode, CacheRetentionSetting, JoinMode, SessionLayout, UIStyle, ViewerStyle } from "./types.js";
 import { MAX_WORKTREE_TIMEOUT_SECONDS, MIN_WORKTREE_TIMEOUT_SECONDS } from "./worktree.js";
 
 export type { UIStyle };
@@ -145,6 +145,14 @@ export interface SubagentsSettings {
    */
   workflowReference?: "inline" | "skill";
   /**
+   * How the main model gets the `Agent` tool (#235). "on" (default) offers it;
+   * "off" withholds it, so the model cannot start agents itself. Only the
+   * model loses it: workflows and the agents they start, `@type` mentions,
+   * running agents, scheduled jobs and cross-extension RPC are unaffected.
+   * `/agents tool on|off` overrides it for one session. Applies immediately.
+   */
+  agentToolExposure?: AgentToolExposureMode;
+  /**
    * Whether the Claude Code-style FleetView (the navigable main+subagents list
    * rendered below the editor) is shown. Defaults to `true`. Pure-UI: when off,
    * the list never registers and the global key handler never captures input.
@@ -176,10 +184,19 @@ export interface SubagentsSettings {
    * in both directions. Turning it off restores the previous behaviour, where
    * a handle stops resolving once the record is evicted — ~10 minutes after
    * the agent finishes, and only if its result was consumed — and
-   * mentioning it starts a fresh run instead. Persisted sessions also appear
-   * nested under the spawning session in pi's `/resume`.
+   * mentioning it starts a fresh run instead. Where the sessions go is
+   * `sessionLayout`.
    */
   rememberAgents?: boolean;
+  /**
+   * Where a persisted subagent's session file is created. Defaults to
+   * `per-parent`: a folder named after the spawning session's id, beside that
+   * session, so `pi --continue`, `/resume` and id lookup list only the user's
+   * own conversations. `flat` creates it in pi's own session folder for the
+   * agent's cwd, as before, which is normally beside the spawning session.
+   * An agent's `session_dir:` frontmatter wins over both.
+   */
+  sessionLayout?: SessionLayout;
   /**
    * Project/global default for writing each subagent's `.output` transcript
    * (a JSON-lines copy of the run, stored under the OS temp dir).
@@ -422,6 +439,9 @@ export interface SubagentsFileSettings extends SubagentsSettings {
 
 export type ToolDescriptionMode = "full" | "compact" | "custom";
 
+/** How the main model gets the `Agent` tool; see `SubagentsSettings.agentToolExposure`. */
+export type AgentToolExposureMode = "on" | "off";
+
 /** Setter hooks used by applySettings to wire persisted values into in-memory state. */
 export interface SettingsAppliers {
   setMaxConcurrent: (n: number) => void;
@@ -438,9 +458,11 @@ export interface SettingsAppliers {
   setDisableDefaultAgents: (b: boolean) => void;
   setToolDescriptionMode: (mode: ToolDescriptionMode) => void;
   setWorkflowReference: (mode: "inline" | "skill") => void;
+  setAgentToolExposure: (mode: AgentToolExposureMode) => void;
   setFleetView: (b: boolean) => void;
   setAgentMentions: (mode: AgentMentionMode) => void;
   setRememberAgents: (b: boolean) => void;
+  setSessionLayout: (layout: SessionLayout) => void;
   setCacheRetention: (value: CacheRetentionSetting) => void;
   setOutputTranscript: (b: boolean) => void;
   setWorktreeIsolation: (b: boolean) => void;
@@ -466,6 +488,7 @@ const VALID_TOOL_DESCRIPTION_MODES: ReadonlySet<string> = new Set<ToolDescriptio
 const VALID_AGENT_MENTION_MODES: ReadonlySet<string> = new Set<AgentMentionMode>(["model", "direct", "off"]);
 const VALID_UI_STYLES: ReadonlySet<string> = new Set<UIStyle>(["pi", "claude"]);
 const VALID_VIEWER_STYLES: ReadonlySet<string> = new Set<ViewerStyle>(["chat", "compact"]);
+const VALID_AGENT_TOOL_EXPOSURE_MODES: ReadonlySet<string> = new Set<AgentToolExposureMode>(["on", "off"]);
 
 // Sanity ceilings — prevent hand-edited configs from asking for values that
 // make no operational sense (e.g. 1e6 concurrent subagents). Permissive enough
@@ -588,6 +611,9 @@ function sanitize(raw: unknown): SubagentsFileSettings {
   if (r.workflowReference === "inline" || r.workflowReference === "skill") {
     out.workflowReference = r.workflowReference;
   }
+  if (typeof r.agentToolExposure === "string" && VALID_AGENT_TOOL_EXPOSURE_MODES.has(r.agentToolExposure)) {
+    out.agentToolExposure = r.agentToolExposure as AgentToolExposureMode;
+  }
   if (typeof r.fleetView === "boolean") {
     out.fleetView = r.fleetView;
   }
@@ -600,6 +626,9 @@ function sanitize(raw: unknown): SubagentsFileSettings {
   }
   if (typeof r.rememberAgents === "boolean") {
     out.rememberAgents = r.rememberAgents;
+  }
+  if (r.sessionLayout === "per-parent" || r.sessionLayout === "flat") {
+    out.sessionLayout = r.sessionLayout;
   }
   if (typeof r.outputTranscript === "boolean") {
     out.outputTranscript = r.outputTranscript;
@@ -780,9 +809,11 @@ export function applySettings(s: SubagentsSettings, appliers: SettingsAppliers):
   if (typeof s.disableDefaultAgents === "boolean") appliers.setDisableDefaultAgents(s.disableDefaultAgents);
   if (s.toolDescriptionMode) appliers.setToolDescriptionMode(s.toolDescriptionMode);
   if (s.workflowReference) appliers.setWorkflowReference(s.workflowReference);
+  if (s.agentToolExposure) appliers.setAgentToolExposure(s.agentToolExposure);
   if (typeof s.fleetView === "boolean") appliers.setFleetView(s.fleetView);
   if (s.agentMentions) appliers.setAgentMentions(s.agentMentions);
   if (typeof s.rememberAgents === "boolean") appliers.setRememberAgents(s.rememberAgents);
+  if (s.sessionLayout) appliers.setSessionLayout(s.sessionLayout);
   if (s.cacheRetention) appliers.setCacheRetention(s.cacheRetention);
   if (typeof s.outputTranscript === "boolean") appliers.setOutputTranscript(s.outputTranscript);
   if (typeof s.worktreeIsolation === "boolean") appliers.setWorktreeIsolation(s.worktreeIsolation);

@@ -2,7 +2,7 @@
  * agent-registry.ts — Agent record storage, tombstone persistence, and handle resolution.
  */
 
-import { worktreeLost } from "../agent-record-entry.js";
+import { type AgentRecordEntryData, worktreeLost } from "../agent-record-entry.js";
 import type { AgentRecord, AgentTombstone, MentionResolution } from "../types.js";
 import { MAX_TOMBSTONES } from "./manager-types.js";
 
@@ -74,6 +74,46 @@ export class AgentRegistry {
       completedAt: record.completedAt ?? Date.now(),
       worktreeLost: worktreeLost(record) || undefined,
     });
+    this.capTombstones();
+  }
+
+  /**
+   * Re-learn the names this session's saved agents held, from their
+   * `subagents:record` entries. Tombstones live in memory, so a reload or a
+   * restart starts without them, and `clearCompleted` drops them at every
+   * session boundary; this runs right after it, on the session now open. So
+   * `@explore` reaches the agent this session called that, its names stay
+   * reserved, and a reload changes neither. Claude Code likewise rebuilds its
+   * agent-name registry from the transcript when a session is resumed.
+   *
+   * An agent live in this process keeps its record instead. One without a
+   * handle or a session file has nothing to be reached by or to reopen. When
+   * two agents held the same name, the newer one keeps it.
+   */
+  restoreTombstones(entries: readonly AgentRecordEntryData[]): void {
+    const restorable = entries
+      .filter((entry) => entry.handle !== undefined && entry.sessionFile !== undefined && !this.agents.has(entry.id))
+      .map((entry) => ({ entry, at: entry.completedAt ?? entry.startedAt }))
+      .sort((a, b) => a.at - b.at);
+    for (const { entry, at } of restorable) {
+      const handle = entry.handle as string;
+      this.tombstones.set(handle, {
+        handle,
+        alias: entry.alias,
+        autoNamed: entry.autoNamed,
+        id: entry.id,
+        type: entry.type,
+        description: entry.description,
+        sessionFile: entry.sessionFile as string,
+        completedAt: at,
+        worktreeLost: entry.worktreeLost,
+      });
+    }
+    this.capTombstones();
+  }
+
+  /** Bound the memory a long session can accumulate, newest names kept. */
+  private capTombstones(): void {
     while (this.tombstones.size > MAX_TOMBSTONES) {
       const oldest = [...this.tombstones.values()].reduce((a, b) => (a.completedAt <= b.completedAt ? a : b));
       this.tombstones.delete(oldest.handle);

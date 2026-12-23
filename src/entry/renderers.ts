@@ -2,7 +2,7 @@ import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
 import { Container, Markdown, Text } from "@earendil-works/pi-tui";
 import { getStatusNote } from "../status-note.js";
 import type { AgentRecord, NotificationDetails } from "../types.js";
-import { type AgentActivity, type AgentDetails, formatCost, formatMs, formatTokens, formatTurns, type Theme } from "../ui/agent-widget.js";
+import { type AgentActivity, type AgentDetails, formatCost, formatTokens, formatTurns, type Theme } from "../ui/agent-widget.js";
 import { resolveMarkdownTheme } from "../ui/viewer/viewer-types.js";
 import { renderWorkflowEntryCard } from "../ui/workflow-card.js";
 import {
@@ -17,6 +17,7 @@ import {
   type WorkflowEntryData,
   workflowEntryData,
 } from "../workflow/entry.js";
+import { formatElapsed } from "../workflow/progress.js";
 import { escapeXml } from "../xml.js";
 
 // ---- Shared helpers ----
@@ -118,7 +119,7 @@ export function formatTaskNotification(record: AgentRecord, resultMaxLen: number
     record.toolCallId ? `<tool-use-id>${escapeXml(record.toolCallId)}</tool-use-id>` : null,
     record.outputFile ? `<output-file>${escapeXml(record.outputFile)}</output-file>` : null,
     `<status>${escapeXml(status)}</status>`,
-    `<summary>${agentLabel} ${record.status}${getStatusNote(record.status)}</summary>`,
+    `<summary>${agentLabel} ${record.status}${getStatusNote(record.status, record.stopReason)}</summary>`,
     `<result>${escapeXml(resultPreview)}</result>`,
     `<usage><total_tokens>${totalTokens}</total_tokens><tool_uses>${record.toolUses}</tool_uses>${ctxXml}${compactXml}${costXml}<duration_ms>${durationMs}</duration_ms></usage>`,
     `</task-notification>`,
@@ -203,9 +204,11 @@ export function registerSubagentRenderers(pi: ExtensionAPI, isShowCost: () => bo
       }
 
       function renderOne(d: NotificationDetails): NotificationPart {
+        const isLost = d.lostWork === true;
         const isError = d.status === "error" || d.status === "stopped" || d.status === "aborted";
-        const icon = isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
-        const statusText = isError ? d.status
+        const icon = isLost ? theme.fg("warning", "⚠") : isError ? theme.fg("error", "✗") : theme.fg("success", "✓");
+        const statusText = isLost ? "lost when the previous session ended"
+          : isError ? d.status
           : d.status === "steered" ? "completed (steered)"
           : "completed";
 
@@ -221,7 +224,7 @@ export function registerSubagentRenderers(pi: ExtensionAPI, isShowCost: () => bo
           const costText = formatCost(d.totalCost ?? 0);
           if (costText) parts.push(costText);
         }
-        if (d.durationMs > 0) parts.push(formatMs(d.durationMs));
+        if (d.durationMs > 0) parts.push(formatElapsed(d.durationMs));
         if (parts.length) {
           pre += "\n  " + parts.map(p => theme.fg("dim", p)).join(" " + theme.fg("dim", "·") + " ");
         }

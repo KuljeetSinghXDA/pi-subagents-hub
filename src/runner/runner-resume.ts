@@ -12,6 +12,7 @@ import {
   forwardAbortSignal,
   getLastAssistantText,
   observeRun,
+  setSessionAbortHandler,
 } from "./runner-helpers.js";
 import { normalizeMaxTurns, resolveEffectiveMaxTurns } from "./runner-settings.js";
 import type { ResumeAgentOptions, RunResult } from "./runner-types.js";
@@ -42,6 +43,8 @@ export async function resumeAgent(
   const startLen = session.messages.length;
   const collector = collectResponseText(session);
   const cleanupAbort = forwardAbortSignal(session, options.signal);
+  // A child extension calling ctx.abort() during a resumed turn must stop it.
+  setSessionAbortHandler(session, () => { void session.abort(); });
   // Already resolved: `undefined` is unlimited. Looking it up again would
   // consult the process-global registry and ignore the caller's.
   const maxTurns = options.maxTurnsResolved
@@ -91,6 +94,7 @@ export async function resumeAgent(
     collector.unsubscribe();
     run.unsubscribe();
     cleanupAbort();
+    setSessionAbortHandler(session, undefined);
   }
 
   return {

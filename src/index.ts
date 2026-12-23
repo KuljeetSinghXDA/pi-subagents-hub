@@ -23,12 +23,22 @@ import {
   getHeadlessWaitMinutes,
   normalizeMaxTurns,
   resolveEffectiveMaxTurns,
+  SUBAGENT_TOOL_NAMES,
   setDefaultMaxTurns,
   setGraceTurns,
   setHeadlessWaitMinutes,
   setRememberAgents,
+  setSessionLayout,
   setUncutPromptProviders,
 } from "./agent-runner.js";
+import {
+  AGENT_TOOL_ENTRY_TYPE,
+  AGENT_TOOL_OFF_MESSAGE,
+  AGENT_TOOL_ON_MESSAGE,
+  type AgentToolEntryData,
+  latestAgentToolEntry,
+  planAgentToolSurface,
+} from "./agent-tool-switch.js";
 import {
   formatToolsSuffix,
   getAgentConfig,
@@ -100,6 +110,7 @@ import {
 } from "./package-resources.js";
 import { SubagentScheduler, setLongTimeout } from "./schedule.js";
 import {
+  type AgentToolExposureMode,
   applyAndEmitLoaded,
   loadSettings,
   type SettingsAppliers,
@@ -137,6 +148,7 @@ import {
   type WorkflowMenuDeps,
 } from "./ui/workflow-menu.js";
 import { PendingUsagePool } from "./usage.js";
+import { saveWorkflowRun } from "./workflow/entry.js";
 import {
   pauseWorkflowTask,
   resumeWorkflowTask,
@@ -430,6 +442,70 @@ export default function (pi: ExtensionAPI) {
     return normalizeMaxTurns(getAgentConfig(record.type)?.maxTurns ?? explicit ?? record.invocation?.maxTurns ?? getDefaultMaxTurns());
   }
 
+  // The `agentToolExposure` setting (#235). A session's own `/agents tool on|off`
+  // choice is kept in its switch entry and wins; see agent-tool-switch.ts.
+  let agentToolExposure: AgentToolExposureMode = "on";
+  function getAgentToolExposure(): AgentToolExposureMode { return agentToolExposure; }
+
+  /**
+   * Bring the main model's tools in line with the Agent tool switch (#235) and
+   * record what it withholds in the session. `session` sets the session's own
+   * choice; `{ disabled: undefined }` clears it, so the setting applies again.
+   *
+   * Returns whether the model has the Agent tool afterwards, or `undefined` if
+   * a pi call threw or the host lacks the active-tools API: best-effort, like
+   * the collision check, since a switch that took the session down would be
+   * worse than one that did not apply.
+   */
+  function applyAgentToolSwitch(ctx: ExtensionContext, session?: { disabled: boolean | undefined }): boolean | undefined {
+    if (
+      typeof pi.getActiveTools !== "function"
+      || typeof pi.getAllTools !== "function"
+      || typeof pi.setActiveTools !== "function"
+    ) {
+      return undefined;
+    }
+    try {
+      const entry = latestAgentToolEntry(ctx.sessionManager.getBranch());
+      const override = session ? session.disabled : entry?.disabled;
+      const before = pi.getActiveTools();
+      const plan = planAgentToolSurface({
+        active: before,
+        disabled: override ?? agentToolExposure === "off",
+        withheld: entry?.withheld ?? false,
+        registered: pi.getAllTools().some((tool: { name?: string }) => tool.name === SUBAGENT_TOOL_NAMES.AGENT),
+      });
+      if (plan.active.length !== before.length) pi.setActiveTools(plan.active);
+
+      if (override !== entry?.disabled || plan.withheld !== (entry?.withheld ?? false)) {
+        pi.appendEntry<AgentToolEntryData>(AGENT_TOOL_ENTRY_TYPE, {
+          ...(override !== undefined && { disabled: override }),
+          withheld: plan.withheld,
+        });
+      }
+      return pi.getActiveTools().includes(SUBAGENT_TOOL_NAMES.AGENT);
+    } catch {
+      return undefined;
+    }
+  }
+
+  function applyAgentToolExposureSetting(mode: AgentToolExposureMode): void {
+    agentToolExposure = mode;
+    if (currentCtx) applyAgentToolSwitch(currentCtx, { disabled: undefined });
+  }
+
+  /** The Settings row's note when this session overrides the setting with `/agents tool`. */
+  function agentToolSessionNote(): string {
+    const ctx = currentCtx;
+    if (!ctx) return "";
+    try {
+      const disabled = latestAgentToolEntry(ctx.sessionManager.getBranch())?.disabled;
+      return disabled === undefined ? "" : `. This session: ${disabled ? "off" : "on"} (/agents tool), until this setting changes`;
+    } catch {
+      return "";
+    }
+  }
+
   const settingsAppliers: SettingsAppliers = {
     setMaxConcurrent: (n) => manager.setMaxConcurrent(n),
     setMaxConcurrentForeground: (n) => manager.setMaxConcurrentForeground(n),
@@ -445,9 +521,13 @@ export default function (pi: ExtensionAPI) {
     setDisableDefaultAgents,
     setToolDescriptionMode,
     setWorkflowReference,
+    // State only: session_start applies the switch after the collision check, and
+    // the Settings menu row applies immediately through its own deps method.
+    setAgentToolExposure: (mode) => { agentToolExposure = mode; },
     setFleetView: setFleetViewEnabled,
     setAgentMentions: setAgentMentionMode,
     setRememberAgents,
+    setSessionLayout,
     setCacheRetention,
     setOutputTranscript: setOutputTranscriptDefault,
     setWorktreeIsolation: setWorktreeIsolationEnabled,
@@ -733,6 +813,9 @@ export default function (pi: ExtensionAPI) {
     setToolDescriptionMode,
     getWorkflowReference,
     setWorkflowReference,
+    getAgentToolExposure,
+    setAgentToolExposure: applyAgentToolExposureSetting,
+    getAgentToolNote: agentToolSessionNote,
     getConfigCwd: configCwd,
   };
 
@@ -760,6 +843,19 @@ export default function (pi: ExtensionAPI) {
     handler: async (args, ctx) => {
       const [action, ...rest] = args.trim().split(/\s+/);
       const target = rest.join(" ").trim() || undefined;
+      if (action === "tool") {
+        const word = rest.length === 1 ? rest[0] : undefined;
+        if (word !== "on" && word !== "off") {
+          ctx.ui.notify("Usage: /agents, or /agents tool on|off", "warning");
+          return;
+        }
+        const hasAgentTool = applyAgentToolSwitch(ctx, { disabled: word === "off" });
+        if (hasAgentTool === undefined) ctx.ui.notify("Couldn't change the model's tools.", "warning");
+        else if (word === "off") ctx.ui.notify(`${AGENT_TOOL_OFF_MESSAGE} (this session)`, "info");
+        else if (hasAgentTool) ctx.ui.notify(`${AGENT_TOOL_ON_MESSAGE} (this session)`, "info");
+        else ctx.ui.notify("The Agent tool isn't available in this session (--tools or --exclude-tools left it out).", "warning");
+        return;
+      }
       if (action === "pause") { await pauseAgentsCommand(ctx, target, pauseDeps); return; }
       if (action === "resume") { await resumeAgentsCommand(ctx, target, pauseDeps); return; }
       if (action === "revive") { await reviveAgentsCommand(ctx, target, pauseDeps); return; }
@@ -821,12 +917,18 @@ export default function (pi: ExtensionAPI) {
       return {
         pause: () => {
           const ok = pauseWorkflowTask(task);
-          if (ok && currentCtx) syncPauseManifest(currentCtx, park, manager, workflowTasks);
+          if (ok) {
+            saveWorkflowRun(pi, task);
+            if (currentCtx) syncPauseManifest(currentCtx, park, manager, workflowTasks);
+          }
           return ok;
         },
         resume: () => {
           const ok = resumeWorkflowTask(task);
-          if (ok && currentCtx) syncPauseManifest(currentCtx, park, manager, workflowTasks);
+          if (ok) {
+            saveWorkflowRun(pi, task);
+            if (currentCtx) syncPauseManifest(currentCtx, park, manager, workflowTasks);
+          }
           return ok;
         },
         skip: index => control.skip(index) === true,
@@ -872,6 +974,7 @@ export default function (pi: ExtensionAPI) {
       resolveAgentRef,
       isSchedulingEnabled,
       isWorkflowsEnabled,
+      applyAgentToolSwitch: (c) => { applyAgentToolSwitch(c); },
       resolveWorkflowCollisions: (c) => resolveWorkflowCollisions(pi, c, workflowTool.description, {
         isWorkflowsEnabled,
         isWorkflowsPinned,

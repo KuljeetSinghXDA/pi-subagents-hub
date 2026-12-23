@@ -130,11 +130,11 @@ You are operating as a sub-agent invoked to handle a specific task.
       ? `\n\n<agent_instructions>\n${config.systemPrompt}\n</agent_instructions>`
       : "";
 
-    // Place shared/stable content first so the LLM's KV cache can reuse the
-    // inherited prefix across all subagent invocations. The parent prompt is
-    // placed verbatim (no wrapper tag) so it forms an identical byte prefix
-    // with the parent session, maximising KV cache hits. The <active_agent>
-    // tag and env block vary per call and are placed after the cached prefix.
+    // Stable content first, so children of the same agent type send an
+    // identical prefix and reuse each other's prompt cache. The <active_agent>
+    // tag and env block vary per call and come after it. A child never reuses
+    // the parent's cache: its tool list, which the cache key starts with,
+    // differs from the parent's (#497).
     return identity + "\n\n" + bridge + "\n\n" + activeAgentTag + envBlock + worktreeBlock + workflowBlock + delegationBlock + customSection + extrasSuffix;
   }
 
@@ -172,12 +172,7 @@ export function inheritableParentPrompt(rendered: string, cwd: string): string {
   const section = cwdSection(cwd);
   const cwdAt = rendered.lastIndexOf(section);
   if (cwdAt < 0) return rendered;
-  let head = rendered.slice(0, cwdAt);
-  const model = trailingSection(head, "model");
-  if (model) head = head.slice(0, head.length - model.length);
-  const skills = trailingSection(head, "skills");
-  if (skills) head = head.slice(0, head.length - skills.length);
-  return head;
+  return withoutTrailingSections(rendered.slice(0, cwdAt), ["skills", "model"]);
 }
 
 /**
@@ -195,18 +190,23 @@ export function inheritableParentPrompt(rendered: string, cwd: string): string {
 export function withoutCwdSection(rendered: string, cwd: string): string {
   const section = cwdSection(cwd);
   const at = rendered.lastIndexOf(section);
-  const withoutCwd = at < 0 ? rendered : rendered.slice(0, at) + rendered.slice(at + section.length);
-  const open = withoutCwd.lastIndexOf("\n\n<model>\n");
-  if (open < 0) return withoutCwd;
-  const close = withoutCwd.indexOf("\n</model>", open);
-  return close < 0 ? withoutCwd : withoutCwd.slice(0, open) + withoutCwd.slice(close + "\n</model>".length);
+  if (at < 0) return rendered;
+  return withoutTrailingSections(rendered.slice(0, at), ["model"]) + rendered.slice(at + section.length);
 }
 
-/** The `<tag>…</tag>` section that ends the prompt, if there is one. */
-function trailingSection(rendered: string, tag: string): string | undefined {
-  if (!rendered.endsWith(`\n</${tag}>`)) return undefined;
-  const open = rendered.lastIndexOf(`\n\n<${tag}>\n`);
-  return open < 0 ? undefined : rendered.slice(open);
+/**
+ * `head` without the sections named in `names` at its end, in any order. Only
+ * sections pi renders from the session's own state are named, so a preamble
+ * that ends in a tagged block of its own (a custom SYSTEM.md) keeps it.
+ */
+function withoutTrailingSections(head: string, names: readonly string[]): string {
+  let rest = head;
+  for (;;) {
+    const name = names.find((n) => rest.endsWith(`\n</${n}>`));
+    const at = name === undefined ? -1 : rest.lastIndexOf(`\n\n<${name}>\n`);
+    if (at < 0) return rest;
+    rest = rest.slice(0, at);
+  }
 }
 
 /** The `cwd` section as pi renders it after the preceding section. */

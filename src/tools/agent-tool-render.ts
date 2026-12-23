@@ -5,11 +5,11 @@ import {
   type AgentDetails,
   fgPreservingNestedStyles,
   formatCost,
-  formatMs,
   formatTurns,
   SPINNER,
   type Theme,
 } from "../ui/agent-widget.js";
+import { formatElapsed } from "../workflow/progress.js";
 
 export function renderAgentToolCall(
   args: { subagent_type: string; description?: string; name?: string },
@@ -72,12 +72,14 @@ export function renderAgentToolResult(
   }
 
   if (details.status === "completed" || details.status === "steered") {
-    const duration = formatMs(details.durationMs ?? 0);
     const isSteered = details.status === "steered";
     const icon = isSteered ? theme.fg("warning", "✓") : theme.fg("success", "✓");
     const s = stats(details);
     let line = icon + (s ? " " + s : "");
-    line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", duration);
+    // A run under a second is effectively instant: show no duration.
+    if (typeof details.durationMs === "number" && details.durationMs >= 1000) {
+      line += " " + theme.fg("dim", "·") + " " + theme.fg("dim", formatElapsed(details.durationMs));
+    }
 
     if (options.expanded) {
       const resultText = result.content[0]?.type === "text" ? result.content[0].text ?? "" : "";

@@ -17,7 +17,7 @@
 import { isTopLevelAgent } from "./agent-manager.js";
 import { type ModelRegistry, resolveModel } from "./model-resolver.js";
 import { checkModelScope } from "./model-scope.js";
-import { toSubagentInfo } from "./subagent-info.js";
+import { type SubagentInfo, toSubagentInfo } from "./subagent-info.js";
 import type { AgentRecord } from "./types.js";
 import type { WorkflowDetail, WorkflowInfo } from "./workflow-info.js";
 
@@ -73,6 +73,8 @@ export const FEATURES = [
   "workflow-events", "workflow-get", "workflow-list",
   "workflow-result", "workflow-args", "workflow-logs",
   "stop-settles", "settling",
+  "child-sessions",
+  "saved-records",
 ] as const;
 
 /** Minimal AgentManager interface needed by the spawn/stop/consume/pause/resume RPCs. */
@@ -112,6 +114,12 @@ export interface SpawnCapable {
    * snapshot from `listAgents`, which carries the whole record.
    */
   getRecord(id: string): Pick<AgentRecord, "parentAgentId" | "workflowId"> | undefined;
+  /**
+   * The agent's latest saved record on the session's branch, for `get` once
+   * the agent is no longer in memory: evicted, or from before a reload or a
+   * restart.
+   */
+  getSaved(id: string): SubagentInfo | undefined;
   /** Every record the manager holds, owned agents included, any status. */
   listAgents(): AgentRecord[];
   /**
@@ -383,8 +391,10 @@ export function registerRpcHandlers(deps: RpcDeps): RpcHandle {
   const unsubGet = wire<{ requestId: string; agentId: string }>(
     "get", ({ agentId }) => {
       const record = manager.listAgents().find(candidate => candidate.id === agentId);
-      if (!record) throw new Error("Agent not found");
-      return { agent: snapshot(record) };
+      if (record) return { agent: snapshot(record) };
+      const saved = manager.getSaved(agentId);
+      if (!saved) throw new Error("Agent not found");
+      return { agent: saved };
     },
   );
 

@@ -4,6 +4,7 @@
 
 import { homedir } from "node:os";
 import { isAbsolute, resolve } from "node:path";
+import type { AssistantMessage } from "@earendil-works/pi-ai";
 import type { AgentSession, AgentSessionEvent } from "@earendil-works/pi-coding-agent";
 import { extractText } from "../context.js";
 import { clearDurableContextUsage } from "../usage.js";
@@ -41,20 +42,40 @@ export function getLastAssistantText(session: AgentSession, startIndex = 0): str
 }
 
 /**
- * Error message of THIS invocation's final assistant message, when that turn
- * failed.
+ * The last assistant message at or after `startIndex`: how this invocation's
+ * final turn ended.
  */
-export function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
+export function finalAssistant(session: AgentSession, startIndex = 0): AssistantMessage | undefined {
   for (let i = session.messages.length - 1; i >= startIndex; i--) {
     const msg = session.messages[i];
-    if (msg.role !== "assistant") continue;
-    if (msg.stopReason === "error") {
-      return (msg as { errorMessage?: string }).errorMessage?.trim() || "provider error with no output";
-    }
-    if (msg.stopReason === "length" && !extractText(msg.content).trim()) {
-      return "run hit the output token limit before producing any text";
-    }
-    return undefined;
+    if (msg.role === "assistant") return msg as AssistantMessage;
+  }
+  return undefined;
+}
+
+/**
+ * Error message of THIS invocation's final assistant message, when that turn
+ * failed. Three failure shapes, all keyed off how the final turn STOPPED:
+ *   - stopReason "error": a provider failure pi resolved instead of rejecting
+ *     (any text; partial output is surfaced separately).
+ *   - stopReason "aborted": the run was cut short, e.g. an extension inside the
+ *     child called `ctx.abort()` (#494). Aborts this extension causes still
+ *     settle as "stopped" (parent/user stop) or "aborted" (turn limit): the
+ *     manager's `settleOutcome` ranks both above a failure.
+ *   - stopReason "length" with NO text: a silent max-token death — the run hit
+ *     the output-token ceiling before writing anything, which would otherwise
+ *     land as a "completed" run with an empty result (the #144 symptom).
+ * Everything else completes: a clean "stop"/"toolUse" final, and — crucially — a
+ * "length" stop that DID produce text (a legitimate truncated-but-useful answer).
+ * Bounded by `startIndex` (like the text fallback) so a resume that produced no
+ * assistant message of its own never inherits a PRIOR turn's stop reason.
+ */
+export function finalTurnError(session: AgentSession, startIndex = 0): string | undefined {
+  const msg = finalAssistant(session, startIndex);
+  if (msg?.stopReason === "error") return msg.errorMessage?.trim() || "provider error with no output";
+  if (msg?.stopReason === "aborted") return msg.errorMessage?.trim() || "run was aborted";
+  if (msg?.stopReason === "length" && !extractText(msg.content).trim()) {
+    return "run hit the output token limit before producing any text";
   }
   return undefined;
 }
@@ -151,6 +172,25 @@ export function forwardAbortSignal(session: AgentSession, signal?: AbortSignal):
   const onAbort = () => session.abort();
   signal.addEventListener("abort", onAbort, { once: true });
   return () => signal.removeEventListener("abort", onAbort);
+}
+
+/**
+ * The abort handler currently owning one session's extension `ctx.abort()`.
+ * A session is reused across runs (resumes), so the handler is swapped per
+ * run and cleared in finally. Binding `abortHandler` once reads this map at
+ * call time.
+ */
+const sessionAbortHandlers = new WeakMap<AgentSession, () => void>();
+
+/** Install the handler `ctx.abort()` invokes for `session`, or clear it. */
+export function setSessionAbortHandler(session: AgentSession, handler: (() => void) | undefined): void {
+  if (handler) sessionAbortHandlers.set(session, handler);
+  else sessionAbortHandlers.delete(session);
+}
+
+/** Invoke the session's current extension abort handler, if any. */
+export function dispatchSessionAbort(session: AgentSession): void {
+  sessionAbortHandlers.get(session)?.();
 }
 
 export function resolveConfiguredSessionDir(sessionDir: string | undefined, cwd: string): string | undefined {

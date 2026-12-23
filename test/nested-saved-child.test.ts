@@ -1,4 +1,4 @@
-import { mkdtempSync, rmSync, writeFileSync } from "node:fs";
+import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
@@ -47,6 +47,27 @@ describe("findSavedChild", () => {
 
     const file = session("renamed.jsonl", { parentSession: parent }, named("scout#11111111"), named("kei-implementer#2e152674"));
     expect(findSavedChild(parent, "2e152674-61da-4c4")).toMatchObject({ sessionFile: file, type: "kei-implementer" });
+  });
+
+  it("finds a child in the per-parent folder named after the parent session id", () => {
+    const parentId = "11111111-2222-3333";
+    const parentWithId = session("with-id.jsonl", { id: parentId }, named("kei-orchestrator#c3e58183"));
+    const subdir = join(dir, parentId);
+    mkdirSync(subdir, { recursive: true });
+    const childFile = join(subdir, "child.jsonl");
+    writeFileSync(
+      childFile,
+      [
+        { type: "session", version: 3, id: "child", cwd: "/workspace", parentSession: parentWithId },
+        named("kei-implementer#2e152674"),
+      ].map((e) => JSON.stringify(e)).join("\n") + "\n",
+    );
+
+    expect(findSavedChild(parentWithId, "2e152674-61da-4c4")).toEqual({
+      sessionFile: childFile,
+      type: "kei-implementer",
+      id: "2e152674-61da-4c4",
+    });
   });
 
   it("refuses no parent file and two children with the same name", () => {

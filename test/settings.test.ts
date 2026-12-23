@@ -109,6 +109,26 @@ describe("settings persistence", () => {
     expect(loadSettings(projectDir)).toEqual({ cacheRetention: "short", maxConcurrent: 4 });
   });
 
+  it("round-trips sessionLayout; keeps the two values, drops others", () => {
+    for (const v of ["per-parent", "flat"] as const) {
+      saveSettings({ sessionLayout: v }, projectDir);
+      expect(loadSettings(projectDir)).toEqual({ sessionLayout: v });
+    }
+    saveSettings({}, projectDir);
+    writeGlobal({ sessionLayout: "nested" } as any);
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
+  it("round-trips agentToolExposure; keeps on/off, drops others", () => {
+    for (const v of ["on", "off"] as const) {
+      saveSettings({ agentToolExposure: v }, projectDir);
+      expect(loadSettings(projectDir)).toEqual({ agentToolExposure: v });
+    }
+    saveSettings({}, projectDir);
+    writeGlobal({ agentToolExposure: "maybe" } as any);
+    expect(loadSettings(projectDir)).toEqual({});
+  });
+
   it("accepts toolExposure values, drops unknown ones, and preserves it on save", () => {
     writeProject({ toolExposure: "deferred", maxConcurrent: 8 });
     expect(loadSettings(projectDir)).toEqual({ toolExposure: "deferred", maxConcurrent: 8 });
@@ -721,6 +741,8 @@ describe("settings persistence", () => {
         setUncutPromptProviders: vi.fn(),
         setUIStyle: vi.fn(),
         setViewerStyle: vi.fn(),
+        setSessionLayout: vi.fn(),
+        setAgentToolExposure: vi.fn(),
       };
     });
 
@@ -914,6 +936,13 @@ describe("settings persistence", () => {
       expect(appliers.setRememberAgents).toHaveBeenCalledTimes(1); // absence is "use default"
     });
 
+    it("applies sessionLayout; skips it when absent", () => {
+      applySettings({ sessionLayout: "flat" }, appliers);
+      expect(appliers.setSessionLayout).toHaveBeenCalledWith("flat");
+      applySettings({}, appliers);
+      expect(appliers.setSessionLayout).toHaveBeenCalledTimes(1);
+    });
+
     it("applies scopeModels: false", () => {
       applySettings({ scopeModels: false }, appliers);
       expect(appliers.setScopeModels).toHaveBeenCalledWith(false);
@@ -927,6 +956,13 @@ describe("settings persistence", () => {
     it("applies toolDescriptionMode", () => {
       applySettings({ toolDescriptionMode: "full" }, appliers);
       expect(appliers.setToolDescriptionMode).toHaveBeenCalledWith("full");
+    });
+
+    it("applies agentToolExposure; skips it when absent", () => {
+      applySettings({ agentToolExposure: "off" }, appliers);
+      expect(appliers.setAgentToolExposure).toHaveBeenCalledWith("off");
+      applySettings({}, appliers);
+      expect(appliers.setAgentToolExposure).toHaveBeenCalledTimes(1);
     });
 
     it("applies outputTranscript (both true and false)", () => {
@@ -1033,6 +1069,8 @@ describe("settings persistence", () => {
         setPackageAgents: vi.fn(),
         setPackageWorkflows: vi.fn(),
         setUncutPromptProviders: vi.fn(),
+        setSessionLayout: vi.fn(),
+        setAgentToolExposure: vi.fn(),
       };
     });
 

@@ -1,6 +1,6 @@
 import { beforeEach, describe, expect, it } from "vitest";
 import { getAgentConfig, registerAgents } from "../src/agent-types.js";
-import { buildAgentPrompt, inheritableParentPrompt } from "../src/prompts.js";
+import { buildAgentPrompt, inheritableParentPrompt, withoutCwdSection } from "../src/prompts.js";
 import type { AgentConfig, EnvInfo } from "../src/types.js";
 
 const env: EnvInfo = {
@@ -530,5 +530,32 @@ describe("inheritableParentPrompt", () => {
     const forced = `${preamble}\n\n${skills}`;
     expect(inheritableParentPrompt(forced, "/work")).toBe(forced);
     expect(inheritableParentPrompt(`${preamble}\n\n<cwd>\n/other\n</cwd>`, "/work")).toContain("/other");
+  });
+});
+
+describe("inherited prompt section edge cases", () => {
+  const p = "You are pi.\n\n<project_context>\nRules.\n</project_context>";
+  const skills = "<skills>\n<available_skills>\n  <skill><name>a</name></skill>\n</available_skills>\n</skills>";
+  const model = "<model>\nYou are powered by the model M (provider: p).\n</model>";
+  const ext = "<extension_instructions>\nX\n</extension_instructions>";
+
+  it("keeps a tagged block the preamble itself ends in", () => {
+    const custom = "You are pi.\n\n<guidelines>\nBe brief.\n</guidelines>";
+    expect(inheritableParentPrompt(`${custom}\n\n${model}\n\n<cwd>\n/work\n</cwd>`, "/work")).toBe(custom);
+  });
+
+  it("withoutCwdSection drops model and cwd, keeps skills and extension sections", () => {
+    const rendered = `${p}\n\n${skills}\n\n${model}\n\n<cwd>\n/work\n</cwd>\n\n${ext}`;
+    expect(withoutCwdSection(rendered, "/work")).toBe(`${p}\n\n${skills}\n\n${ext}`);
+  });
+
+  it("withoutCwdSection drops only cwd on pi < 1.9.1 prompts", () => {
+    const rendered = `${p}\n\n${skills}\n\n<cwd>\n/work\n</cwd>\n\n${ext}`;
+    expect(withoutCwdSection(rendered, "/work")).toBe(`${p}\n\n${skills}\n\n${ext}`);
+  });
+
+  it("withoutCwdSection returns a prompt without cwd unchanged", () => {
+    const forced = `${p}\n\n${model}`;
+    expect(withoutCwdSection(forced, "/work")).toBe(forced);
   });
 });

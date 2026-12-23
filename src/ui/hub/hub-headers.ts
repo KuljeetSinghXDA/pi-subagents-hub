@@ -8,7 +8,7 @@ import type { AgentRecord, UIStyle } from "../../types.js";
 import { getLifetimeTotal, getSessionContextPercent } from "../../usage.js";
 import {
   elapsedMs,
-  formatDuration,
+  formatElapsed,
   type PhaseGroup,
   runIdentity,
   runStatusMark,
@@ -74,7 +74,7 @@ export function agentHeaderLines(input: {
   const { activity, parentName, record, th, width } = input;
   const mode = getPromptModeLabel(record.type);
   const tools = activity?.toolUses ?? record.toolUses;
-  const elapsed = formatDuration(elapsedMs({ startTime: record.startedAt, endTime: record.completedAt }, Date.now()));
+  const elapsed = formatElapsed(elapsedMs({ startTime: record.startedAt, endTime: record.completedAt }, Date.now()));
   const tokens = getLifetimeTotal(record.lifetimeUsage);
   const stats: string[] = [];
   if (tools > 0) stats.push(`${tools} tool${tools === 1 ? "" : "s"}`);

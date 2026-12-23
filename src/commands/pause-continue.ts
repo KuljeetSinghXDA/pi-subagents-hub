@@ -9,7 +9,7 @@ import {
   SettingsManager,
 } from "@earendil-works/pi-coding-agent";
 import { type AgentManager, isResumable, isTopLevelAgent } from "../agent-manager.js";
-import { reopenTarget } from "../agent-record-entry.js";
+import { AGENT_RECORD_ENTRY_TYPE, type AgentRecordEntryData, agentRecordEntryData, reopenTarget } from "../agent-record-entry.js";
 import { getDefaultMaxTurns, normalizeMaxTurns } from "../agent-runner.js";
 import { getAgentConfig, resolveSpawnType } from "../agent-types.js";
 import { runInChildSessionContext } from "../child-context.js";
@@ -26,6 +26,7 @@ import { continueSessionBare, finalReportFromSessionFile } from "../session-cont
 import { shadowToolsFactory } from "../shadow-tools.js";
 import type { AgentRecord, AgentTombstone } from "../types.js";
 import type { AgentActivity } from "../ui/agent-widget.js";
+import { saveWorkflowRun } from "../workflow/entry.js";
 import { pauseWorkflowTask, resumeWorkflowTask, type WorkflowTask } from "../workflow/task.js";
 import { type ParkGateController, pauseOwnedChildren, recordName } from "./pause-state.js";
 
@@ -152,6 +153,11 @@ export function pauseAgentRecord(
         : undefined;
   if (refusal || !manager.pause(record.id)) return refusal ?? "not pausable";
   pauseOwnedChildren(record.id, manager);
+  // Persist the parked state: the latest saved record must not stay `running`,
+  // or the next session would report a parked agent as lost.
+  try {
+    pi.appendEntry<AgentRecordEntryData>(AGENT_RECORD_ENTRY_TYPE, agentRecordEntryData(record));
+  } catch { /* stale `pi` after shutdown */ }
   pi.events.emit("subagents:paused", {
     id: record.id,
     type: record.type,
@@ -373,6 +379,7 @@ export async function pauseAllCommand(
   for (const task of activeWorkflows) {
     if (pauseWorkflowTask(task)) {
       pausedWorkflows++;
+      saveWorkflowRun(pi, task);
     }
   }
   syncPauseManifest(ctx, park, manager, workflowTasks);
@@ -791,6 +798,7 @@ export async function continuePausedCommand(
     if (resumeWorkflowTask(task)) {
       resumedWorkflows++;
       handledWorkflowIds.add(task.id);
+      saveWorkflowRun(pi, task);
     } else {
       failedWorkflows++;
     }
@@ -806,6 +814,7 @@ export async function continuePausedCommand(
         if (resumeWorkflowTask(live)) {
           resumedWorkflows++;
           handledWorkflowIds.add(entry.id);
+          saveWorkflowRun(pi, live);
         } else {
           failedWorkflows++;
           remainingWorkflows.push(entry);
@@ -1004,7 +1013,9 @@ async function reviveTombstoneWithId(
   try {
     const id = spawnResolved(deps.pi, ctx, reopen.type, prompt, {
       description: entry.description,
-      reclaim: { handle: entry.handle, alias: entry.alias },
+      // The same id, as `Agent({ resume })` keeps it: one conversation, one id,
+      // so the id the model holds still names this continuation.
+      reclaim: { id: entry.id, handle: entry.handle, alias: entry.alias },
       resumeSessionFile: entry.sessionFile,
       isBackground: true,
     });

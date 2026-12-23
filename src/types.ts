@@ -3,16 +3,37 @@
  */
 
 import type { CacheRetention, ThinkingLevel } from "@earendil-works/pi-ai";
-import type { AgentSession } from "@earendil-works/pi-coding-agent";
+import type { AgentSession, NormalizedBuildSystemPromptOptions } from "@earendil-works/pi-coding-agent";
 import type { LifetimeUsage } from "./usage.js";
 
 export type { ThinkingLevel };
+
+/** One loaded AGENTS.md / CLAUDE.md, in the shape pi's system prompt takes it. */
+export type ContextFile = NormalizedBuildSystemPromptOptions["contextFiles"][number];
+
+/** A child session as `subagents:child:*` announces it (#332). */
+export interface ChildSessionIds {
+  sessionId: string;
+  /** The session that spawned it: the main session, or a nested agent's own. */
+  parentSessionId?: string;
+}
 
 /** Agent type: any string name (built-in defaults or user-defined). */
 export type SubagentType = string;
 
 /** Memory scope for persistent agent memory. */
 export type MemoryScope = "user" | "project" | "local";
+
+/**
+ * Where a persisted subagent's pi session is created:
+ * - `per-parent`: in a folder named after the spawning session's id, beside
+ *   that session's file. pi reads its sessions folder one level deep, so
+ *   `--continue`, `/resume` and id lookup see only the user's own sessions.
+ * - `flat`: pi's own session folder for the agent's cwd, as before: beside
+ *   the spawning session's file unless the agent runs in a worktree or pi was
+ *   started with `--session-dir`.
+ */
+export type SessionLayout = 'per-parent' | 'flat';
 
 /**
  * Isolation mode for agent execution.
@@ -69,6 +90,13 @@ export interface AgentConfig {
   allowedSubagents?: "all" | string[];
   systemPrompt: string;
   promptMode: "replace" | "append";
+  /**
+   * Run without the global and project context files (`AGENTS.md`, `CLAUDE.md`)
+   * that a `replace`-mode agent otherwise gets — pi's `--no-context-files` for one
+   * agent, and Claude Code's `omitClaudeMd`. An `append`-mode agent already has
+   * them inside the parent prompt it inherits.
+   */
+  noContextFiles?: boolean;
   /** Default for spawn: fork parent conversation. undefined = caller decides. */
   inheritContext?: boolean;
   /** Default for spawn: run in background. undefined = caller decides. */
@@ -225,7 +253,15 @@ export interface AgentRecord {
   pendingChildNotifications?: Set<Promise<void>>;
   startedAt: number;
   completedAt?: number;
+  /**
+   * Why a `stopped` agent stopped, when it was not the user: `session_end` marks
+   * one stopped by the session shutting down. Its saved record then still counts
+   * as lost, and the next session tells the model about it.
+   */
+  stopReason?: "session_end";
   session?: AgentSession;
+  /** Set from `subagents:child:session-created` until `subagents:child:disposed` (#332). */
+  childSession?: ChildSessionIds;
   abortController?: AbortController;
   promise?: Promise<string>;
   /**
@@ -325,12 +361,15 @@ export interface AgentRecord {
   compactionCount: number;
   /**
    * Whether this agent runs in the background. Tri-state, initialized at spawn
-   * from `SpawnOptions.isBackground` and flipped `false` → `true` (once, never
-   * back) by `sendToBackground`: `true` = background, `false` =
+   * from `SpawnOptions.isBackground`, flipped `false` → `true` by
+   * `sendToBackground`, and set for each resume of the agent: `true` for a
+   * background resume, `false` for a foreground one. `true` = background, `false` =
    * foreground (has an inline Agent tool-result surface), `undefined` = the
    * caller never declared it (e.g. a cross-extension RPC spawn, which is detached
    * and has no inline surface). The widget's background-only filter keys off this
    * — and excludes only explicit `false`, so `undefined` agents stay visible.
+   * For lost-work records, `undefined` is treated as background: the spawn is
+   * detached and has no inline result surface to report it.
    * Reliable across ALL spawn paths, unlike the UI-only `invocation` snapshot,
    * which only the Agent-tool path populates.
    */
@@ -420,6 +459,11 @@ export interface NotificationDetails {
   outputFile?: string;
   error?: string;
   resultPreview: string;
+  /**
+   * Set on the notice about work a previous session lost. Saved in the session,
+   * it is what keeps a later session from reporting the same loss again.
+   */
+  lostWork?: true;
   /** Additional agents in a group notification. */
   others?: NotificationDetails[];
 }

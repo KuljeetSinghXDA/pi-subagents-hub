@@ -9,13 +9,13 @@ import {
   FleetList,
   type FleetUICtx,
   type FleetWorkflow,
-  formatFleetElapsed,
   formatFleetTokens,
   formatProgressBar,
   SHARED_DOCK_COORDINATOR_KEY,
   SHARED_FLEET_COORDINATOR_KEY,
 } from "../src/ui/fleet-list.js";
 import type { WorkflowDialogSource } from "../src/ui/workflow-view.js";
+import { formatElapsedCompact } from "../src/workflow/progress.js";
 
 // ---- Key sequences (see node_modules/@earendil-works/pi-tui/dist/keys.js) ----
 const DOWN = "\x1b[B";
@@ -229,15 +229,26 @@ function harness(
   };
 }
 
-describe("formatFleetElapsed", () => {
-  it("renders integer seconds (no decimal, no suffix)", () => {
-    expect(formatFleetElapsed(0)).toBe("0s");
-    expect(formatFleetElapsed(11_000)).toBe("11s");
-    expect(formatFleetElapsed(11_400)).toBe("11s");
-    expect(formatFleetElapsed(11_600)).toBe("12s");
+describe("formatElapsedCompact", () => {
+  it("renders integer seconds under a minute", () => {
+    expect(formatElapsedCompact(0)).toBe("0s");
+    expect(formatElapsedCompact(11_000)).toBe("11s");
+    expect(formatElapsedCompact(11_400)).toBe("11s");
+    expect(formatElapsedCompact(11_600)).toBe("11s");
+    expect(formatElapsedCompact(59_000)).toBe("59s");
+  });
+  it("renders minutes and seconds under an hour (#472)", () => {
+    expect(formatElapsedCompact(59_600)).toBe("59s");
+    expect(formatElapsedCompact(60_000)).toBe("1m00s");
+    expect(formatElapsedCompact(763_000)).toBe("12m43s");
+    expect(formatElapsedCompact(3_599_000)).toBe("59m59s");
+  });
+  it("renders hours and minutes from an hour on (#472)", () => {
+    expect(formatElapsedCompact(3_600_000)).toBe("1h00m");
+    expect(formatElapsedCompact(13_037_000)).toBe("3h37m");
   });
   it("floors negatives to 0s", () => {
-    expect(formatFleetElapsed(-500)).toBe("0s");
+    expect(formatElapsedCompact(-500)).toBe("0s");
   });
 });
 

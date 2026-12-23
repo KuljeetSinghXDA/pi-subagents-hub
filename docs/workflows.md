@@ -57,7 +57,7 @@ Three surfaces, in increasing order of detail.
 A **card in the transcript**, updating as the run goes:
 
 ```text
-▸ SubagentWorkflow  auth-audit                       3/7 agents · 1m12s
+▸ SubagentWorkflow  auth-audit                       3/7 agents · 1m 12s
   Find routes missing auth checks, then verify each finding
   ╭─ Scan
   │ └─ ✔ discover        · Explore · sonnet 4.5 · 26.4k · 8 tool calls · 25s
@@ -113,12 +113,14 @@ Invalidation is deliberately broader than matching: a changed child or sibling c
 
 Four things it will not do:
 
-- **Cross sessions.** The journal is keyed to the session that wrote it. Restart pi and the run id is dead — you get `No workflow run "<id>" in this session.`
+- **Cross sessions.** The journal is keyed to the session that wrote it, so a run id from another session gives `No workflow run "<id>" in this session.` Within one session the id survives `/reload`, a restart and `pi --continue`, because the session records each run. If the journal itself is gone (it lives in the OS temp dir, which a reboot clears), the resume runs every agent live and says `Nothing to replay`.
 - **Resume a live run.** Stop it from `/agents → Workflows` first; while it is running you get `Workflow "<id>" is still running.`
 - **Replay a failure.** A journaled failure is retried live and stops further replay across the run.
 - **Replay a run that used `agent({ resume })` at all.** A replayed agent is text from a file rather than a live child, so there would be no conversation left for a later `resume` to continue.
 
 Replayed rows are annotated `from resume journal` on the card and in the inspector, and the completion notification counts them — a resume never quietly looks like a run that was simply fast. Passing only `resumeFromRunId`, with no script of its own, re-runs that run's own script.
+
+A run still going when pi crashes, quits, reloads or switches sessions is reported to the model once, with the next message you send: its run id, and whether a resume can replay anything. Nothing restarts on its own. With workflows off, the report waits until they are back on.
 
 ### 5. Save it
 
@@ -231,7 +233,7 @@ export const meta = {
 | `scriptPath` | string | A script file, absolute or project-relative. **Takes precedence over `script`** — this is how an edited workflow is re-run |
 | `name` | string | A saved workflow — `<name>.js` in one of the three directories above. Lowest precedence |
 | `args` | any | Handed to the script as the `args` global, verbatim. Must be JSON-shaped |
-| `resumeFromRunId` | string | Replay an earlier run in this session. Matches `^wf_[a-z0-9-]{6,}$` |
+| `resumeFromRunId` | string | Replay an earlier run in this session. Matches `^wf_[a-z0-9-]{6,}$`. Survives `/reload` and a restart |
 | `title` / `description` | string | Accepted and ignored — for Claude Code parity, so a ported call does not fail. A workflow is named by its `meta` block |
 
 At least one of `script` / `scriptPath` / `name` is required; `scriptPath` wins over `script`, which wins over `name`.

@@ -13,7 +13,7 @@ import {
 } from "@earendil-works/pi-coding-agent";
 import type { Storage } from "@earendil-works/pi-durable";
 import type { NestedAgentManager } from "../nested-tools.js";
-import type { EffectiveThinkingLevel, SubagentType } from "../types.js";
+import type { ContextFile, EffectiveThinkingLevel, SubagentType } from "../types.js";
 import type { LifetimeUsage } from "../usage.js";
 import type { CompiledSchema } from "../workflow/json-schema.js";
 
@@ -92,6 +92,12 @@ export interface RunOptions {
   disallowedTools?: string[];
   /** Storage backend for @earendil-works/pi-durable harness (defaults to MemoryStorage). */
   storage?: Storage;
+  /**
+   * The main session's context files (global and project AGENTS.md / CLAUDE.md),
+   * for a `replace`-mode agent to receive; none when omitted. Ignored for an
+   * `append`-mode agent or one with `no_context_files`.
+   */
+  contextFiles?: ContextFile[];
   inheritContext?: boolean;
   thinkingLevel?: EffectiveThinkingLevel;
   /**
@@ -145,6 +151,11 @@ export interface RunOptions {
    * parent's repo, so config resolving inside it is correct.)
    */
   configCwd?: string;
+  /**
+   * Called synchronously once the session exists, immediately before its extensions
+   * bind, so nothing the child's extensions do in `session_start` can precede it.
+   */
+  onBeforeBind?: (session: AgentSession) => void;
   /** Called on tool start/end with activity info. */
   onToolActivity?: (activity: ToolActivity) => void;
   /** Called on streaming text deltas from the assistant response. */
