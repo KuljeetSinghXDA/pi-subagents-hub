@@ -1,6 +1,6 @@
 import { existsSync, mkdirSync, mkdtempSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
-import { join } from "node:path";
+import { basename, join } from "node:path";
 import { afterEach, beforeEach, describe, expect, it, vi } from "vitest";
 
 // Mock homedir so the user-scope legacy fallback check (~/.pi/agent-memory)
@@ -111,8 +111,8 @@ describe("memory", () => {
 
     it("uses a reserved bounded directory name for Unicode-only names", () => {
       const dir = resolveMemoryDir("审查员", "project", tmpDir);
-      expect(dir).toMatch(/\/\.encoded-[a-f0-9]{64}$/);
-      expect(() => resolveMemoryDir(dir.split("/").at(-1)!, "project", tmpDir)).toThrow("Unsafe agent name");
+      expect(basename(dir)).toMatch(/^\.encoded-[a-f0-9]{64}$/);
+      expect(() => resolveMemoryDir(basename(dir), "project", tmpDir)).toThrow("Unsafe agent name");
       expect(resolveMemoryDir("\ud800", "project", tmpDir)).not.toBe(resolveMemoryDir("\ud801", "project", tmpDir));
     });
 

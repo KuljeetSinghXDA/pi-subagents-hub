@@ -1,31 +1,30 @@
 import * as fs from "node:fs";
 import * as os from "node:os";
 import * as path from "node:path";
+import { fileURLToPath } from "node:url";
 import { TuiTest } from "@microsoft/tui-test";
 import { describe, expect, it } from "vitest";
 
 /**
- * The suite drives a real `pi` session through a PTY. `npm run test` puts
- * `node_modules/.bin` on PATH, and the @earendil-works/pi-coding-agent
- * dependency ships the `pi` CLI there, so CI resolves it without a global
- * install. The scan only guards invocations without that PATH entry (a bare
- * `vitest` from another directory); it checks for the file rather than
- * spawning `pi --version` to stay cheap and side-effect-free.
+ * The suite drives a real `pi` session through a PTY. Resolve the CLI entry
+ * from the installed package and launch it with Node: `node_modules/.bin/pi`
+ * is a POSIX shell script on every platform, which Windows cannot spawn
+ * directly ("not a valid Win32 application"), and this does not depend on npm
+ * adding `.bin` to PATH.
  */
-function piBinaryAvailable(): boolean {
-  for (const dir of (process.env.PATH ?? "").split(path.delimiter)) {
-    if (!dir) continue;
-    try {
-      fs.accessSync(path.join(dir, "pi"), fs.constants.X_OK);
-      return true;
-    } catch {
-      // keep scanning
-    }
+function resolvePiCli(): string | undefined {
+  try {
+    const entry = fileURLToPath(import.meta.resolve("@earendil-works/pi-coding-agent"));
+    const cli = path.resolve(path.dirname(entry), "bundle", "cli.js");
+    return fs.existsSync(cli) ? cli : undefined;
+  } catch {
+    return undefined;
   }
-  return false;
 }
 
-describe.skipIf(!piBinaryAvailable())("FleetView interactive TUI e2e with faux provider", () => {
+const PI_CLI = resolvePiCli();
+
+describe.skipIf(!PI_CLI)("FleetView interactive TUI e2e with faux provider", () => {
   it(
     "renders fleet view, navigates with Left arrow, dismisses with Right, and auto-expands on agent addition",
     async () => {
@@ -125,9 +124,12 @@ export default function (pi: ExtensionAPI) {
 
       const tui = TuiTest.ephemeral();
       try {
+        const piCli = PI_CLI;
+        if (!piCli) throw new Error("pi CLI entry not found");
         await tui.run(
-          "pi",
+          process.execPath,
           [
+            piCli,
             "--no-session",
             "-e",
             path.resolve("./src/index.ts"),
@@ -220,7 +222,7 @@ export default function (pi: ExtensionAPI) {
         expect(screenText).toContain("↑↓ select · enter view");
       } finally {
         await tui.close();
-        fs.rmSync(tmpDir, { recursive: true, force: true });
+        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
     },
     60000,

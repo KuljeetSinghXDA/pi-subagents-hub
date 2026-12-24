@@ -16,10 +16,11 @@
 import { mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import { afterEach, beforeEach, describe, expect, it } from "vitest";
 import { journalKey, readJournal, type WorkflowJournalEntry } from "../src/workflow/journal.js";
 
-const FIXTURE = new URL("./fixtures/workflow-journal-v1.jsonl", import.meta.url);
+const FIXTURE = fileURLToPath(new URL("./fixtures/workflow-journal-v1.jsonl", import.meta.url));
 
 /**
  * Every field a settled call can carry, as `appendJournal` writes it.
@@ -44,7 +45,7 @@ describe("the journal format", () => {
   });
 
   it("reads the checked-in fixture, in position order", () => {
-    const entries = readJournal(FIXTURE.pathname);
+    const entries = readJournal(FIXTURE);
     // Six settled entries; the future-shaped one is accepted too, the legacy
     // arrival-only line and the truncated last line are not.
     expect(entries.map(entry => entry.path)).toEqual([
@@ -60,7 +61,7 @@ describe("the journal format", () => {
   });
 
   it("keeps every field the writer can emit, on the entries that carried it", () => {
-    const entries = byIndex(readJournal(FIXTURE.pathname));
+    const entries = byIndex(readJournal(FIXTURE));
     expect(entries.get(0)).toMatchObject({ ok: true, text: "files: auth.ts, session.ts" });
     expect(entries.get(2)?.gate).toEqual({ ok: true, output: "12 passed", cwd: "/repo" });
     expect(entries.get(3)).toMatchObject({ ok: false, error: "provider timeout" });
@@ -71,7 +72,7 @@ describe("the journal format", () => {
   it("does not reject an entry carrying fields this version does not know", () => {
     // A journal written by a newer build must degrade, not disappear: the
     // reader ignores what it does not understand rather than dropping the line.
-    const entry = readJournal(FIXTURE.pathname).find(candidate => candidate.path === "#6");
+    const entry = readJournal(FIXTURE).find(candidate => candidate.path === "#6");
     expect(entry).toBeDefined();
     expect((entry as Record<string, unknown>).v).toBe(2);
   });
@@ -80,7 +81,7 @@ describe("the journal format", () => {
     // Pins the canonical form. Adding a slot to `journalKey` — or changing
     // which options it covers — invalidates every journal on disk, and this
     // fails first.
-    const entries = byIndex(readJournal(FIXTURE.pathname));
+    const entries = byIndex(readJournal(FIXTURE));
     expect(entries.get(0)?.key).toBe(journalKey({ prompt: "map the auth module" }));
     expect(entries.get(1)?.key).toBe(journalKey({ prompt: "review auth.ts", agentType: "Explore" }));
     expect(entries.get(2)?.key).toBe(journalKey({ prompt: "fix the flaky test", gate: "npm test" }));

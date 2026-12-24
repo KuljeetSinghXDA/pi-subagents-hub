@@ -1,5 +1,5 @@
 import { execFileSync } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, writeFileSync } from "node:fs";
 import { platform, tmpdir } from "node:os";
 import { join } from "node:path";
 import type { ExtensionAPI } from "@earendil-works/pi-coding-agent";
@@ -64,6 +64,26 @@ function initGitRepo(): string {
   execFileSync("git", ["add", "README.md"], { cwd: dir, stdio: "pipe" });
   execFileSync("git", ["commit", "-m", "initial"], { cwd: dir, stdio: "pipe" });
   return dir;
+}
+
+/** Compare real paths: git prints long paths with forward slashes on Windows, while tmpdir() may use an 8.3 short path. */
+function canonicalPath(p: string): string {
+  let resolved = p;
+  try {
+    resolved = realpathSync.native(p);
+  } catch {
+    // Paths whose removal or corruption is under test may no longer exist.
+  }
+  return platform() === "win32" ? resolved.replace(/\\/g, "/").toLowerCase() : resolved;
+}
+
+function gitWorktreePaths(repoDir: string): string[] {
+  return execFileSync("git", ["worktree", "list", "--porcelain"], {
+    cwd: repoDir, encoding: "utf-8", stdio: "pipe",
+  })
+    .split(/\r?\n/)
+    .filter(line => line.startsWith("worktree "))
+    .map(line => line.slice("worktree ".length).trim());
 }
 
 describe("worktree", () => {
@@ -216,8 +236,8 @@ describe("worktree", () => {
         expect(await createWorktree(tracking, repoDir, "partial-registered", baseDir)).toBeUndefined();
         expect(partial).toBeDefined();
         expect(existsSync(partial!)).toBe(false);
-        const list = execFileSync("git", ["worktree", "list", "--porcelain"], { cwd: repoDir, stdio: "pipe" }).toString();
-        expect(list).not.toContain(partial!);
+        const list = gitWorktreePaths(repoDir).map(canonicalPath);
+        expect(list).not.toContain(canonicalPath(partial!));
         expect(calls.some(args => args[0] === "worktree" && args[1] === "prune")).toBe(false);
       } finally {
         rmSync(baseDir, { recursive: true, force: true });
@@ -616,9 +636,7 @@ describe("cleanupWorktree — failure path", () => {
       expect(result).toEqual({ hasChanges: true, path: wt.path, error: expect.any(String) });
       expect(vi.mocked(failing.exec).mock.calls.some(([, args]) =>
         args[0] === "worktree" && args[1] === "remove")).toBe(false);
-      expect(execFileSync("git", ["worktree", "list", "--porcelain"], {
-        cwd: repoDir, encoding: "utf-8", stdio: "pipe",
-      })).toContain(wt.path);
+      expect(gitWorktreePaths(repoDir).map(canonicalPath)).toContain(canonicalPath(wt.path));
     } finally {
       rmSync(baseDir, { recursive: true, force: true });
     }
