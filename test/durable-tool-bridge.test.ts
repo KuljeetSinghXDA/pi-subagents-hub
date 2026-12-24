@@ -224,6 +224,22 @@ describe("bridgePiToolToDurableTool", () => {
 });
 
 describe("bridgeDurableTool", () => {
+  it("preserves the wrapped tool's subject metadata", () => {
+    const nativeWrite: ToolRegistration = defineTool({
+      name: "write",
+      description: "Write file",
+      parameters: {},
+      subject: (args: any) => ({ path: args.path }),
+      async execute() {
+        return { output: [] };
+      },
+    });
+
+    const bridged = bridgeDurableTool(nativeWrite);
+
+    expect(bridged.subject?.({ path: "/tmp/x" })).toEqual({ path: "/tmp/x" });
+  });
+
   it("adapts a native ToolRegistration with full lifecycle hooks and event forwarding", async () => {
     const starts: Array<{ toolName: string; toolCallId: string; args: unknown }> = [];
     const updates: Array<{ toolName: string; toolCallId: string; partialResult: any }> = [];

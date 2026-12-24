@@ -918,7 +918,9 @@ async function executeDurableAgentPrompt(
 
   let abortPromise: Promise<void> | undefined;
   const abortDurable = () => {
-    abortPromise ??= conversation?.abort(BACKGROUND_CONTEXT).catch(() => {});
+    // pi-durable 1.11 resolves abort() with the withdrawn inputs; this runner
+    // tracks its inputs through Submission.wait() and has no sender to hand back to.
+    abortPromise ??= conversation?.abort(BACKGROUND_CONTEXT).then(() => {}, () => {});
   };
   // `ctx.abort()` from a child extension stops this run. It is tracked apart
   // from options.signal/run.aborted: an extension abort ends as an error (#494),

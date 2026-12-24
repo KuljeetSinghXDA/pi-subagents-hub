@@ -14,6 +14,11 @@ import { defineTool, type ToolPark, type ToolRegistration } from "@earendil-work
  */
 type JsonValue = null | boolean | number | string | JsonValue[] | { [key: string]: JsonValue };
 
+/** `ToolRegistration.subject` from pi-durable 1.11; optional so the bridge still compiles against the 1.10 floor. */
+type ToolRegistrationWithSubject = ToolRegistration & {
+  subject?: (args: any, outcome?: any) => JsonValue;
+};
+
 /** Set of tools that are idempotent and safe to rerun if interrupted by process restart. */
 const REPLAY_SAFE_TOOLS = new Set([
   "read",
@@ -279,7 +284,8 @@ export function bridgeDurableTool(
   tool: ToolRegistration,
   options: BridgeToolOptions = {},
 ): ToolRegistration {
-  return defineTool({
+  const subject = (tool as ToolRegistrationWithSubject).subject;
+  const bridged = defineTool({
     name: tool.name,
     description: tool.description ?? "",
     parameters: tool.parameters,
@@ -364,4 +370,5 @@ export function bridgeDurableTool(
       });
     },
   });
+  return subject ? ({ ...bridged, subject } as ToolRegistration) : bridged;
 }
