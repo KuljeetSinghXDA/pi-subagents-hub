@@ -9,6 +9,10 @@ check the entries below for behaviour changes.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Windows test cleanup waits for child processes that still hold a temp directory.** The pause-resume fixture and FleetView TUI e2e test now remove their sandboxes with the async retrying `rm`, preventing an `EBUSY` failure on Windows.
+
 ## [2026.12.241] - 2026-12-24
 
 ### Added

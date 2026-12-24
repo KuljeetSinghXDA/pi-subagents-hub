@@ -222,7 +222,7 @@ export default function (pi: ExtensionAPI) {
         expect(screenText).toContain("↑↓ select · enter view");
       } finally {
         await tui.close();
-        fs.rmSync(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+        await fs.promises.rm(tmpDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
       }
     },
     60000,

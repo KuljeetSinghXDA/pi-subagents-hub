@@ -23,7 +23,8 @@
  * spawn calls — three real background children launched through the live
  * manager registry — not fail as tool-not-found.
  */
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, writeFileSync } from "node:fs";
+import { rm } from "node:fs/promises";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
@@ -261,14 +262,15 @@ describe("ACCEPTANCE (synthesized field-failure session): /continue executes the
     process.env.PI_CODING_AGENT_DIR = agentDir;
   });
 
-  afterEach(() => {
+  afterEach(async () => {
     if (prevSessionDirEnv === undefined) delete process.env.PI_CODING_AGENT_SESSION_DIR;
     else process.env.PI_CODING_AGENT_SESSION_DIR = prevSessionDirEnv;
     if (prevAgentDirEnv === undefined) delete process.env.PI_CODING_AGENT_DIR;
     else process.env.PI_CODING_AGENT_DIR = prevAgentDirEnv;
     process.chdir(prevCwd);
-    rmSync(cwd, { recursive: true, force: true });
-    rmSync(agentDir, { recursive: true, force: true });
+    // Async rm retries EBUSY from a still-exiting child process's cwd on Windows.
+    await rm(cwd, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
+    await rm(agentDir, { recursive: true, force: true, maxRetries: 10, retryDelay: 100 });
   });
 
   it("heals the three pending Agent calls into real background spawns", async () => {
